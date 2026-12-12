@@ -78,6 +78,11 @@ Use the native Usage card for personal viewing. Under the tracker's [terms](http
 
 If you distribute a fork, update the service's `User-Agent` to identify your project and provide a contact URL. This project is independent of OpenAI and the tracker.
 
+## My extensions
+
+- [Agent Task Timeline](https://github.com/mv2sa/openchamber-agent-task-timeline) shows which agents your chat called and when.
+- [OMOS queues](https://github.com/mv2sa/omos-queues) lets you reorder model fallbacks and review changes before saving.
+
 ## Build and verify
 
 Use Bun 1.3.14, Node.js 24 and Python 3.
