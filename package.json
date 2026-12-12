@@ -1,0 +1,37 @@
+{
+  "name": "openchamber-codex-reset-forecast",
+  "version": "0.2.0",
+  "description": "Codex reset forecasts for OpenChamber.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p service && bun --no-install node_modules/@openchamber/sdk/scripts/bundle-guest.ts --node src/main.ts service/main.js",
+    "test": "bun test",
+    "check:sdk": "bun --no-install node_modules/@openchamber/sdk/scripts/check-guest.ts .",
+    "package": "python3 scripts/package.py",
+    "check": "bun run build && node --check service/main.js && bun run test && bun run check:sdk && bun run package && bun --no-install node_modules/@openchamber/sdk/scripts/check-guest.ts dist/install"
+  },
+  "devDependencies": {
+    "@openchamber/sdk": "2.10.0"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.10.0" },
+    "contributes": {
+      "panel": {
+        "id": "codex-reset-forecast",
+        "name": "Codex reset forecast",
+        "icon": "radar"
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "provides": ["quota"]
+      },
+      "quota": {
+        "providers": []
+      }
+    }
+  }
+}
