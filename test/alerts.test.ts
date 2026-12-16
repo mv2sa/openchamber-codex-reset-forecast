@@ -531,6 +531,71 @@ describe('createAlertStore & controller integration', () => {
         dippedSnapshot,
       );
       expect(store.getState().latched48h).toBe(true);
+
+      // Toggling an unrelated flag while a banked-grant notification is in flight must also keep latched48h intact.
+      let releaseBanked!: () => void;
+      const bankedPending = new Promise<GuestNotifyResult>((resolve) => {
+        releaseBanked = () => resolve({ delivered: true });
+      });
+      const bankedStore = createAlertStore({
+        dataDir: dir,
+        notify: async () => bankedPending,
+        now: () => BASE_TIME + 180_000,
+      });
+      const bankedEval = bankedStore.evaluate(
+        obs({
+          updatedAtMs: BASE_TIME + 180_000,
+          p24: 40,
+          p48: 85,
+          announcement: { kind: 'banked', deadlineMs: DEADLINE, replacesOdds: false },
+          announcementKey: `banked:${BASE_TIME + 180_000}:${DEADLINE}`,
+        }),
+        BASE_TIME + 180_000,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      bankedStore.updateSettings(
+        { ...bankedStore.getSettings(), notifyGlobalReset: false },
+        dippedSnapshot,
+      );
+      releaseBanked();
+      await bankedEval;
+      expect(bankedStore.getState().latched48h).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('propagates startup pending cooldown into getForecastView without triggering a fetch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forecast-startup-pending-'));
+    try {
+      let calls = 0;
+      const first = createForecastController({
+        dataDir: dir,
+        now: () => BASE_TIME,
+        fetch: async () => {
+          calls += 1;
+          return Response.json({
+            updated_at: new Date(BASE_TIME).toISOString(),
+            probabilities: { rounded_24h: 12, rounded_48h: 22 },
+          });
+        },
+      });
+      await first.readUsage();
+      expect(calls).toBe(1);
+
+      // Simulate restart with a persisted cache and unfinalized pending cooldown.
+      writeFileSync(join(dir, 'forecast-cooldown'), 'pending');
+      const restarted = createForecastController({
+        dataDir: dir,
+        now: () => BASE_TIME + 60_000,
+        fetch: async () => { calls += 1; return Response.json({}); },
+      });
+      const view = restarted.getForecastView(BASE_TIME + 60_000);
+      expect(view.snapshot?.p24).toBe(12);
+      expect(view.stale).toBe(true);
+      expect(view.reason).toBe('retry-unknown');
+      expect(calls).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

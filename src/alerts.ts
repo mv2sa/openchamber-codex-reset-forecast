@@ -395,7 +395,7 @@ export function createAlertStore({
         if (settingsRevision !== planRevision && !isPlannedNotificationStillEligible(item, settings, observation.snapshot)) {
           continue;
         }
-        const dispatchRevision = settingsRevision;
+        const dispatchThreshold = settings.threshold;
         try {
           const result = await notify(item.request);
           if (result.delivered) {
@@ -404,7 +404,7 @@ export function createAlertStore({
               lastNotifiedAtMs: atMs,
               lastDeliveryStatus: 'delivered',
             };
-            if (settingsRevision !== dispatchRevision) {
+            if (settings.threshold !== dispatchThreshold) {
               nextDelivered = reconcileStateForSettingsChange(nextDelivered, settings, observation.snapshot);
             }
             if (!saveStateSafe(nextDelivered)) break;

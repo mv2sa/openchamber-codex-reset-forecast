@@ -938,7 +938,7 @@ function createAlertStore({
         if (settingsRevision !== planRevision && !isPlannedNotificationStillEligible(item, settings, observation.snapshot)) {
           continue;
         }
-        const dispatchRevision = settingsRevision;
+        const dispatchThreshold = settings.threshold;
         try {
           const result = await notify(item.request);
           if (result.delivered) {
@@ -947,7 +947,7 @@ function createAlertStore({
               lastNotifiedAtMs: atMs,
               lastDeliveryStatus: "delivered"
             };
-            if (settingsRevision !== dispatchRevision) {
+            if (settings.threshold !== dispatchThreshold) {
               nextDelivered = reconcileStateForSettingsChange(nextDelivered, settings, observation.snapshot);
             }
             if (!saveStateSafe(nextDelivered))
@@ -1468,7 +1468,14 @@ function createForecastController({
         return renderSnapshot(snapshot, at, false, dirty ? "storage" : undefined);
       }
     });
+    try {
+      if (readFileSync3(join3(dataDir, "forecast-cooldown"), "utf8") === "pending") {
+        lastFetchStale = true;
+        lastReason = "retry-unknown";
+      }
+    } catch {}
   } catch {
+    lastFetchStale = true;
     lastReason = "storage";
   }
   const readUsage = async () => {

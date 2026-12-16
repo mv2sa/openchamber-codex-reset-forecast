@@ -106,7 +106,14 @@ export function createForecastController({
         return renderSnapshot(snapshot, at, false, dirty ? 'storage' : undefined);
       },
     });
+    try {
+      if (readFileSync(join(dataDir, 'forecast-cooldown'), 'utf8') === 'pending') {
+        lastFetchStale = true;
+        lastReason = 'retry-unknown';
+      }
+    } catch { /* Missing or already validated by createTracker. */ }
   } catch {
+    lastFetchStale = true;
     lastReason = 'storage';
   }
 
