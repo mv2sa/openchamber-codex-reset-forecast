@@ -2,20 +2,43 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { QuotaProviderUsageData } from '@openchamber/sdk';
-import { forecastSnapshot, isValidSnapshot, renderSnapshot, type ForecastSnapshot } from './forecast';
+import type { ForecastStateView } from './alerts-contract';
+import {
+  forecastObservation,
+  isValidSnapshot,
+  renderSnapshot,
+  type ForecastObservation,
+  type ForecastSnapshot,
+} from './forecast';
 import { createTracker } from './tracker';
 
 const MAX_AGE = 24 * 60 * 60_000;
+const MAX_STALE = 15 * 60_000;
 const MAX_FUTURE = 5 * 60_000;
 
-export function createForecastReader({ dataDir, fetch, now = Date.now }: {
+export type ForecastControllerOptions = {
   dataDir: string;
   fetch?: typeof globalThis.fetch;
   now?: () => number;
-}): () => Promise<QuotaProviderUsageData> {
+  fetchTimeoutMs?: number;
+  onFreshForecast?: (observation: ForecastObservation, atMs: number) => void | Promise<void>;
+};
+
+export function createForecastController({
+  dataDir,
+  fetch,
+  now = Date.now,
+  fetchTimeoutMs,
+  onFreshForecast,
+}: ForecastControllerOptions) {
   const file = join(dataDir, 'forecast-cache.json');
   let snapshot: ForecastSnapshot | null = null;
   let dirty = false;
+  let lastReason: 'retry-unknown' | 'storage' | null = null;
+  let lastFetchStale = false;
+  let pendingFresh: { observation: ForecastObservation; atMs: number } | null = null;
+  let pendingEval: Promise<void> = Promise.resolve();
+
   try {
     if (statSync(file).size > 1024) throw new Error();
     const value: unknown = JSON.parse(readFileSync(file, 'utf8'));
@@ -57,13 +80,15 @@ export function createForecastReader({ dataDir, fetch, now = Date.now }: {
       try { unlinkSync(file); } catch { /* The path may be unavailable. */ }
     }
   };
+
   let tracker: (() => Promise<QuotaProviderUsageData>) | undefined;
   try {
     tracker = createTracker({
-      dataDir, fetch, now,
-      map: (payload, at) => {
-        const value = forecastSnapshot(payload, at);
-        if (!value) return { ok: false, configured: true, usage: null, error: 'Invalid forecast data' };
+      dataDir, fetch, now, fetchTimeoutMs,
+      map: (payload, at, freshFetch) => {
+        const obs = forecastObservation(payload, at);
+        if (!obs) return { ok: false, configured: true, usage: null, error: 'Invalid forecast data' };
+        const value = obs.snapshot;
         const previous = current();
         if (previous && value.updatedAtMs < previous.updatedAtMs) {
           return { ok: false, configured: true, usage: null, error: 'Invalid forecast data' };
@@ -73,24 +98,103 @@ export function createForecastReader({ dataDir, fetch, now = Date.now }: {
           dirty = true;
         }
         flush();
+        if (freshFetch) {
+          pendingFresh = { observation: obs, atMs: at };
+        }
+        lastFetchStale = false;
+        lastReason = dirty ? 'storage' : null;
         return renderSnapshot(snapshot, at, false, dirty ? 'storage' : undefined);
       },
     });
-  } catch { /* No reliable cooldown: serve the snapshot without starting a GET. */ }
+  } catch {
+    lastReason = 'storage';
+  }
 
-  return async () => {
+  const readUsage = async (): Promise<QuotaProviderUsageData> => {
     try {
       current();
       flush();
-      if (!tracker) return { ...renderSnapshot(current(), now(), true, 'storage'), error: 'Forecast storage unavailable' };
-      const result = await tracker();
-      if (result.ok) return result;
-      if (result.error === 'Forecast storage unavailable' || result.error === 'Forecast retry time unknown') {
-        return { ...renderSnapshot(current(), now(), true, result.error === 'Forecast retry time unknown' ? 'retry-unknown' : 'storage'), error: result.error };
+      if (!tracker) {
+        lastFetchStale = true;
+        lastReason = 'storage';
+        return { ...renderSnapshot(current(), now(), true, 'storage'), error: 'Forecast storage unavailable' };
       }
+      const result = await tracker();
+      const fresh = pendingFresh;
+      pendingFresh = null;
+      if (fresh && onFreshForecast) {
+        // Decouple serialized notification delivery from forecast responses so a slow
+        // host callback never stalls /quota, /schedule (10s deadline), or /refresh.
+        pendingEval = pendingEval
+          .catch(() => undefined)
+          .then(() => Promise.resolve(onFreshForecast(fresh.observation, fresh.atMs)).catch(() => undefined));
+      }
+      if (result.ok) return result;
+      lastFetchStale = true;
+      if (result.error === 'Forecast storage unavailable' || result.error === 'Forecast retry time unknown') {
+        const reason = result.error === 'Forecast retry time unknown' ? 'retry-unknown' : 'storage';
+        lastReason = reason;
+        return { ...renderSnapshot(current(), now(), true, reason), error: result.error };
+      }
+      lastReason = dirty ? 'storage' : null;
       return renderSnapshot(current(), now(), true, dirty ? 'storage' : undefined);
     } catch {
+      lastFetchStale = true;
+      lastReason = 'storage';
       return { ...renderSnapshot(snapshot, now(), true, 'storage'), error: 'Forecast storage unavailable' };
     }
   };
+
+  const getForecastView = (atMs: number = now()): ForecastStateView => {
+    let snap: ForecastSnapshot | null = null;
+    try {
+      snap = current();
+    } catch {
+      snap = snapshot;
+    }
+    if (!snap || !isValidSnapshot(snap) || snap.updatedAtMs > atMs + MAX_FUTURE) {
+      return {
+        snapshot: null,
+        stale: true,
+        expired: true,
+        ageMs: null,
+        reason: lastReason,
+        nowMs: atMs,
+      };
+    }
+    const ageMs = Math.max(0, atMs - snap.updatedAtMs);
+    if (ageMs >= MAX_AGE) {
+      return {
+        snapshot: null,
+        stale: true,
+        expired: true,
+        ageMs,
+        reason: lastReason,
+        nowMs: atMs,
+      };
+    }
+    const stale = lastFetchStale || ageMs > MAX_STALE;
+    return {
+      snapshot: snap,
+      stale,
+      expired: false,
+      ageMs,
+      reason: dirty ? 'storage' : lastReason,
+      nowMs: atMs,
+    };
+  };
+
+  return {
+    readUsage,
+    flushAlerts: (): Promise<void> => pendingEval,
+    getForecastView,
+    getCurrentSnapshot: (): ForecastSnapshot | null => {
+      try { return current(); }
+      catch { return snapshot; }
+    },
+  };
+}
+
+export function createForecastReader(options: ForecastControllerOptions): () => Promise<QuotaProviderUsageData> {
+  return createForecastController(options).readUsage;
 }

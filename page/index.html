@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Codex reset forecast</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        background: transparent;
+        color: var(--oc-fg, inherit);
+        font-family: var(--oc-font, system-ui, -apple-system, sans-serif);
+        line-height: 1.45;
+      }
+      [hidden] { display: none !important; }
+      main {
+        max-inline-size: 48rem;
+        margin-inline: auto;
+        padding: 1rem 1rem 2.25rem;
+        display: grid;
+        gap: 1rem;
+      }
+      h1, h2, h3, p { margin: 0; }
+      .header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding-block-end: 0.6rem;
+        border-block-end: 1px solid color-mix(in srgb, var(--oc-fg, currentColor) 12%, transparent);
+      }
+      .header-title {
+        display: grid;
+        gap: 0.2rem;
+        min-inline-size: 0;
+      }
+      .header-title h1 {
+        font-size: 1.15rem;
+        font-weight: 650;
+      }
+      .header-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+      }
+      .header-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+      }
+      .muted {
+        color: var(--oc-muted, currentColor);
+        font-size: 0.85rem;
+      }
+      .card {
+        display: grid;
+        gap: 0.85rem;
+        padding: 1rem;
+        border-radius: var(--oc-radius, 0.55rem);
+        background: color-mix(in srgb, var(--oc-fg, currentColor) 4.5%, transparent);
+        border: 1px solid color-mix(in srgb, var(--oc-fg, currentColor) 10%, transparent);
+      }
+      .card[data-dirty="true"] {
+        border-color: color-mix(in srgb, var(--oc-primary, currentColor) 48%, transparent);
+      }
+      .card-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .card-head h2 {
+        font-size: 0.98rem;
+        font-weight: 650;
+      }
+      .odds-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.85rem;
+      }
+      .odds-box {
+        display: grid;
+        gap: 0.4rem;
+        padding: 0.75rem;
+        border-radius: calc(var(--oc-radius, 0.55rem) - 2px);
+        background: color-mix(in srgb, var(--oc-fg, currentColor) 3.5%, transparent);
+      }
+      .odds-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .odds-label {
+        font-size: 0.85rem;
+        color: var(--oc-muted, currentColor);
+      }
+      .odds-value {
+        font-size: 1.35rem;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+      }
+      .forecast-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        font-size: 0.82rem;
+        color: var(--oc-muted, currentColor);
+      }
+      .source-link {
+        background: none;
+        border: 0;
+        padding: 0;
+        color: var(--oc-primary-text, var(--oc-primary, currentColor));
+        font: inherit;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .threshold-group {
+        display: grid;
+        gap: 0.5rem;
+      }
+      .threshold-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+      }
+      .threshold-slider {
+        flex: 1 1 12rem;
+        min-inline-size: 8rem;
+        accent-color: var(--oc-primary, currentColor);
+      }
+      .threshold-input-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+      }
+      .threshold-number {
+        inline-size: 4.5rem;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .preset-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.4rem;
+      }
+      .field-error {
+        color: var(--oc-error-text, var(--oc-error, currentColor));
+        font-size: 0.8rem;
+      }
+      .toggles-grid {
+        display: grid;
+        gap: 0.65rem;
+      }
+      .actions-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        padding-block-start: 0.25rem;
+      }
+      .actions-spacer {
+        flex: 1 1 auto;
+      }
+      .test-feedback {
+        font-size: 0.83rem;
+      }
+      .test-feedback[data-tone="error"] {
+        color: var(--oc-error-text, var(--oc-error, currentColor));
+      }
+      .test-feedback[data-tone="warning"] {
+        color: var(--oc-warning-text, var(--oc-warning, currentColor));
+      }
+      .test-feedback[data-tone="success"] {
+        color: var(--oc-success-text, var(--oc-success, currentColor));
+      }
+      .footer-note {
+        font-size: 0.8rem;
+        color: var(--oc-muted, currentColor);
+      }
+      @media (max-width: 600px) {
+        main { padding: 0.75rem 0.75rem 2rem; }
+        .odds-grid { grid-template-columns: minmax(0, 1fr); }
+      }
+      @media (pointer: coarse) {
+        button, input[type="number"] { min-block-size: 44px; }
+        input[type="number"] { font-size: max(16px, 1rem); }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app">
+      <header class="header">
+        <div class="header-title">
+          <h1>Codex reset forecast</h1>
+          <div class="header-meta">
+            <span id="status-badge"></span>
+            <span id="as-of-text" class="muted">Loading forecast…</span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="refresh-slot"></span>
+        </div>
+      </header>
+
+      <div id="banner-slot" hidden></div>
+
+      <section class="card" aria-label="Current forecast">
+        <div class="card-head">
+          <h2>Current outlook</h2>
+          <span id="announcement-badge" hidden></span>
+        </div>
+        <div id="announcement-slot" hidden></div>
+        <div id="odds-grid" class="odds-grid">
+          <div class="odds-box">
+            <div class="odds-head">
+              <span id="label-24h" class="odds-label">Next 24h</span>
+              <span id="value-24h" class="odds-value">—</span>
+            </div>
+            <div id="progress-24h"></div>
+          </div>
+          <div class="odds-box">
+            <div class="odds-head">
+              <span id="label-48h" class="odds-label">Next 48h</span>
+              <span id="value-48h" class="odds-value">—</span>
+            </div>
+            <div id="progress-48h"></div>
+          </div>
+        </div>
+        <p id="unavailable-note" class="muted" hidden>Forecast unavailable right now. Try refreshing again shortly.</p>
+        <div class="forecast-meta">
+          <span id="forecast-detail"></span>
+          <span>Data: <button id="source-link" type="button" class="source-link">codex-reset.com</button></span>
+        </div>
+      </section>
+
+      <section id="settings-card" class="card" aria-label="Notification settings">
+        <div class="card-head">
+          <h2>Reset notifications</h2>
+          <span id="dirty-badge" hidden></span>
+        </div>
+        <div id="muted-banner-slot" hidden></div>
+        <div id="enabled-slot"></div>
+
+        <div class="threshold-group">
+          <label for="threshold-input" class="oc-sdk-field-label">Alert threshold (default 80%)</label>
+          <p class="muted">Send a reset-imminent notification when the 48h or 24h forecast reaches this chance. Re-arms after dropping 10 percentage points or after a confirmed reset.</p>
+          <div class="threshold-controls">
+            <input id="threshold-slider" class="threshold-slider" type="range" min="1" max="100" step="1" value="80" aria-label="Alert threshold slider" />
+            <div class="threshold-input-wrap">
+              <input id="threshold-input" class="oc-sdk-input threshold-number" type="number" inputmode="numeric" min="1" max="100" step="1" value="80" />
+              <span class="muted">%</span>
+            </div>
+          </div>
+          <div id="preset-row" class="preset-row" aria-label="Quick threshold presets"></div>
+          <p id="threshold-error" class="field-error" role="alert" hidden></p>
+        </div>
+
+        <div class="toggles-grid" aria-label="Alert types">
+          <div id="notify-48h-slot"></div>
+          <div id="notify-24h-slot"></div>
+          <div id="notify-global-slot"></div>
+          <div id="notify-banked-slot"></div>
+        </div>
+
+        <div class="actions-row">
+          <span id="save-slot"></span>
+          <span id="reset-slot" hidden></span>
+          <span class="actions-spacer"></span>
+          <span id="test-notify-slot"></span>
+        </div>
+        <p id="test-feedback" class="test-feedback" role="status" hidden></p>
+        <p class="footer-note">Background checks run hourly while notifications are enabled (skipped if Usage refreshed recently), sharing a 1-request/minute cap and honoring Retry-After. Enable this extension in OpenChamber Settings → Notifications to receive desktop and phone alerts.</p>
+      </section>
+    </main>
+    <script src="main.js"></script>
+  </body>
+</html>

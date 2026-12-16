@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 INSTALL = DIST / "install"
 manifest = json.loads((ROOT / "package.json").read_text())
-files = ["package.json", "service/main.js", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+files = ["package.json", "service/main.js", "page/index.html", "page/main.js", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 payload = {name: (ROOT / name).read_bytes() for name in files}
 
 if INSTALL.exists():

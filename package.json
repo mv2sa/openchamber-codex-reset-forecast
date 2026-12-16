@@ -1,33 +1,42 @@
 {
   "name": "openchamber-codex-reset-forecast",
-  "version": "0.2.0",
-  "description": "Codex reset forecasts for OpenChamber.",
+  "version": "0.3.0",
+  "description": "Codex reset forecasts and configurable reset-imminent notifications for OpenChamber.",
   "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "mkdir -p service && bun --no-install node_modules/@openchamber/sdk/scripts/bundle-guest.ts --node src/main.ts service/main.js",
+    "build": "mkdir -p service page && bun --no-install node_modules/@openchamber/sdk/scripts/bundle-guest.ts --node src/main.ts service/main.js && bun --no-install node_modules/@openchamber/sdk/scripts/bundle-guest.ts src/page/main.ts page/main.js",
     "test": "bun test",
     "check:sdk": "bun --no-install node_modules/@openchamber/sdk/scripts/check-guest.ts .",
     "package": "python3 scripts/package.py",
-    "check": "bun run build && node --check service/main.js && bun run test && bun run check:sdk && bun run package && bun --no-install node_modules/@openchamber/sdk/scripts/check-guest.ts dist/install"
+    "check": "bun run build && node --check service/main.js && node --check page/main.js && bun run test && bun run check:sdk && bun run package && bun --no-install node_modules/@openchamber/sdk/scripts/check-guest.ts dist/install"
   },
   "devDependencies": {
-    "@openchamber/sdk": "2.10.0"
+    "@openchamber/sdk": "2.10.2"
   },
   "openchamber": {
     "apiVersion": 1,
-    "engines": { "openchamber": ">=2.10.0" },
+    "engines": { "openchamber": ">=2.10.2" },
     "contributes": {
       "panel": {
         "id": "codex-reset-forecast",
         "name": "Codex reset forecast",
         "icon": "radar"
       },
+      "page": {
+        "entry": "page/index.html",
+        "title": "Codex reset forecast",
+        "mobile": true
+      },
+      "capabilities": ["notify"],
       "service": {
         "entry": "service/main.js",
         "runtime": "host",
-        "provides": ["quota"]
+        "provides": ["quota"],
+        "schedule": [
+          { "id": "forecast-check", "cron": "0 * * * *" }
+        ]
       },
       "quota": {
         "providers": []
