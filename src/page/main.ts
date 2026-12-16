@@ -27,6 +27,9 @@ import { formatAge, formatUtc } from '../forecast';
 const SOURCE_URL = 'https://codex-reset.com/';
 const THRESHOLD_PRESETS = [60, 70, 80, 90] as const;
 const DIRTY_REASON = 'Unsaved notification settings.';
+const MAX_STALE_MS = 15 * 60_000;
+const MAX_CACHE_MS = 24 * 60 * 60_000;
+const CLOCK_TICK_MS = 30_000;
 
 function parseThresholdText(raw: string): number | null {
   const trimmed = raw.trim();
@@ -89,6 +92,7 @@ function mountApp() {
   const host = connectHost({ requestTimeoutMs: 20_000 });
 
   let serviceState: ServiceStateResponse | null = null;
+  let stateReceivedAtMs = 0;
   let settingsLoaded = false;
   let settingsVersion = 0;
   let savedSettings: AlertSettings = { ...DEFAULT_ALERT_SETTINGS };
@@ -100,14 +104,13 @@ function mountApp() {
   let loadError: string | null = null;
   let testStatus: { tone: 'success' | 'warning' | 'error'; text: string } | null = null;
   let disposed = false;
-  let supportsPageDirtyGuard = false;
   let lastReportedDirty = false;
 
   const statusBadge: BadgeHandle = mountBadge(statusBadgeSlot, { label: 'Loading', tone: 'neutral' });
   const announcementBadge: BadgeHandle = mountBadge(announcementBadgeSlot, { label: 'Announced', tone: 'info' });
   const dirtyBadge: BadgeHandle = mountBadge(dirtyBadgeSlot, { label: 'Unsaved changes', tone: 'warning' });
-  const progress24h: ProgressHandle = mountProgress(progress24hSlot, { value: 0, tone: 'info' });
-  const progress48h: ProgressHandle = mountProgress(progress48hSlot, { value: 0, tone: 'info' });
+  const progress24h: ProgressHandle = mountProgress(progress24hSlot, { value: 0, tone: 'info', label: 'Next 24h reset probability' });
+  const progress48h: ProgressHandle = mountProgress(progress48hSlot, { value: 0, tone: 'info', label: 'Next 48h reset probability' });
 
   let banner: BannerHandle | null = null;
   let announcementBanner: BannerHandle | null = null;
@@ -284,6 +287,7 @@ function mountApp() {
           : 'Could not read forecast state.';
       } else {
         const staleSettings = fetchSettingsVersion !== settingsVersion;
+        stateReceivedAtMs = Date.now();
         if (staleSettings && serviceState) {
           serviceState = { ...serviceState, forecast: parsed.forecast };
         } else {
@@ -328,6 +332,7 @@ function mountApp() {
         return;
       }
       settingsVersion += 1;
+      stateReceivedAtMs = Date.now();
       serviceState = parsed;
       savedSettings = { ...parsed.settings };
       settingsLoaded = true;
@@ -386,8 +391,29 @@ function mountApp() {
     }
   }
 
-  function renderHeader() {
+  function liveForecastView() {
     const view = serviceState?.forecast;
+    if (!view) return null;
+    const elapsed = stateReceivedAtMs > 0 ? Math.max(0, Date.now() - stateReceivedAtMs) : 0;
+    const nowMs = view.nowMs + elapsed;
+    if (!view.snapshot || view.expired) {
+      return { ...view, snapshot: null, stale: true, expired: true, ageMs: null, nowMs };
+    }
+    const ageMs = Math.max(0, nowMs - view.snapshot.updatedAtMs);
+    if (ageMs >= MAX_CACHE_MS) {
+      return { ...view, snapshot: null, stale: true, expired: true, ageMs, nowMs };
+    }
+    return {
+      ...view,
+      stale: view.stale || ageMs > MAX_STALE_MS,
+      expired: false,
+      ageMs,
+      nowMs,
+    };
+  }
+
+  function renderHeader() {
+    const view = liveForecastView();
     if (!view) {
       statusBadge.update({ label: loading ? 'Loading' : 'Unavailable', tone: 'neutral' });
       asOfText.textContent = loading ? 'Loading forecast…' : 'No forecast loaded';
@@ -412,7 +438,7 @@ function mountApp() {
   }
 
   function renderForecast() {
-    const view = serviceState?.forecast;
+    const view = liveForecastView();
     const snap = view && !view.expired ? view.snapshot : null;
     if (!snap) {
       oddsGrid.hidden = true;
@@ -458,12 +484,14 @@ function mountApp() {
     oddsGrid.hidden = !showOdds;
     if (showOdds) {
       const threshold = savedSettings.threshold;
-      label24h.textContent = view!.stale ? '24h forecast' : 'Next 24h';
-      label48h.textContent = view!.stale ? '48h forecast' : 'Next 48h';
+      const text24 = view!.stale ? '24h forecast' : 'Next 24h';
+      const text48 = view!.stale ? '48h forecast' : 'Next 48h';
+      label24h.textContent = text24;
+      label48h.textContent = text48;
       value24h.textContent = `${p24}%`;
       value48h.textContent = `${p48}%`;
-      progress24h.update({ value: p24, tone: p24 >= threshold ? 'warning' : 'info' });
-      progress48h.update({ value: p48, tone: p48 >= threshold ? 'warning' : 'info' });
+      progress24h.update({ value: p24, tone: p24 >= threshold ? 'warning' : 'info', label: `${text24} reset probability` });
+      progress48h.update({ value: p48, tone: p48 >= threshold ? 'warning' : 'info', label: `${text48} reset probability` });
     }
 
     const details: string[] = [];
@@ -564,7 +592,6 @@ function mountApp() {
   let started = false;
   const unready = host.onReady((context) => {
     applyHostReady(context, document.documentElement);
-    supportsPageDirtyGuard = context.features?.pageDirtyGuard === true;
     if (!started) {
       started = true;
       render();
@@ -572,19 +599,24 @@ function mountApp() {
     }
   });
 
-  const onBeforeUnload = (event: BeforeUnloadEvent) => {
-    if (supportsPageDirtyGuard || !lastReportedDirty) return;
-    event.preventDefault();
-    event.returnValue = '';
+  const onClockTick = () => {
+    if (disposed || !serviceState || document.hidden) return;
+    renderHeader();
+    renderForecast();
   };
-  window.addEventListener('beforeunload', onBeforeUnload);
+  const clockTimer = setInterval(onClockTick, CLOCK_TICK_MS);
+  const onVisibilityChange = () => {
+    if (!document.hidden) onClockTick();
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
 
   window.addEventListener('pagehide', (event) => {
     if (event.persisted) return;
     disposed = true;
     lastReportedDirty = false;
     host.reportPageDirty({ dirty: false });
-    window.removeEventListener('beforeunload', onBeforeUnload);
+    clearInterval(clockTimer);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
     thresholdSlider.removeEventListener('input', onSliderInput);
     thresholdInput.removeEventListener('input', onNumberInput);
     sourceLink.removeEventListener('click', onSourceClick);

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GuestNotifyRequest, GuestNotifyResult } from '@openchamber/sdk';
@@ -426,6 +426,112 @@ describe('createAlertStore & controller integration', () => {
       expect(store.getState()).toEqual(latched);
     } finally {
       try { chmodSync(stateFile, 0o600); } catch { /* ignore */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('retries failed state writes and fails closed until latch is durably persisted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forecast-state-retry-'));
+    const stateFile = join(dir, 'alert-state.json');
+    try {
+      const sent: GuestNotifyRequest[] = [];
+      const store = createAlertStore({
+        dataDir: dir,
+        notify: async (req) => {
+          sent.push(req);
+          // Simulate storage failure right before persisting the delivered latch.
+          rmSync(stateFile, { force: true });
+          mkdirSync(stateFile);
+          return { delivered: true };
+        },
+        now: () => BASE_TIME,
+      });
+
+      await store.evaluate(obs({ p24: 40, p48: 85 }), BASE_TIME);
+      expect(sent).toHaveLength(1);
+      expect(store.getState().latched48h).toBe(true);
+      expect(store.isStorageHealthy()).toBe(false);
+
+      // While persistence is still failing, automatic delivery fails closed (even on 24h escalation).
+      await store.evaluate(obs({ p24: 90, p48: 95 }), BASE_TIME + 60_000);
+      expect(sent).toHaveLength(1);
+
+      // Once storage recovers, the pending latch is flushed even on an identical observation.
+      rmSync(stateFile, { recursive: true });
+      await store.evaluate(obs({ p24: 40, p48: 85 }), BASE_TIME + 120_000);
+      expect(store.isStorageHealthy()).toBe(true);
+      expect(JSON.parse(readFileSync(stateFile, 'utf8')).latched48h).toBe(true);
+
+      // Restarting reads the durably persisted latch and never duplicates the 48h alert.
+      const restarted = createAlertStore({
+        dataDir: dir,
+        notify: async (req) => { sent.push(req); return { delivered: true }; },
+        now: () => BASE_TIME + 180_000,
+      });
+      await restarted.evaluate(obs({ p24: 40, p48: 85 }), BASE_TIME + 180_000);
+      expect(sent).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('unrelated settings toggle preserves hysteresis latch, and mid-flight settings changes reconcile safely', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forecast-race-'));
+    try {
+      const sent: GuestNotifyRequest[] = [];
+      let releaseFirst!: () => void;
+      const firstDelivery = new Promise<GuestNotifyResult>((resolve) => {
+        releaseFirst = () => resolve({ delivered: true });
+      });
+      let deliveryCount = 0;
+      const store = createAlertStore({
+        dataDir: dir,
+        notify: async (req) => {
+          sent.push(req);
+          deliveryCount += 1;
+          if (deliveryCount === 1) return firstDelivery;
+          return { delivered: true };
+        },
+        now: () => BASE_TIME,
+      });
+
+      // Start an observation that plans BOTH 48h (85%) and banked grant notifications.
+      const bankedAndOdds = obs({
+        p24: 40,
+        p48: 85,
+        announcement: { kind: 'banked', deadlineMs: DEADLINE, replacesOdds: false },
+        announcementKey: `banked:${BASE_TIME}:${DEADLINE}`,
+      });
+      const evalPromise = store.evaluate(bankedAndOdds, BASE_TIME);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // While first notify (48h at 85%) is in flight, raise threshold to 90% and disable banked alerts.
+      store.updateSettings(
+        { ...DEFAULT_ALERT_SETTINGS, threshold: 90, notifyBankedGrant: false },
+        bankedAndOdds.snapshot,
+      );
+      releaseFirst();
+      await evalPromise;
+
+      // Second (banked) notification must NOT have been dispatched, and 48h latch is reconciled
+      // against the new 90% threshold (85 < 90 -> unlatched so 90% will still trigger).
+      expect(sent).toHaveLength(1);
+      expect(store.getState().latched48h).toBe(false);
+
+      // Now trigger at 92% -> latches 48h.
+      await store.evaluate(obs({ p24: 40, p48: 92 }), BASE_TIME + 60_000);
+      expect(sent).toHaveLength(2);
+      expect(store.getState().latched48h).toBe(true);
+
+      // Odds dip to 85% (still within 10-point hysteresis of 90%). Toggling an unrelated flag must NOT clear latch.
+      const dippedSnapshot = { updatedAtMs: BASE_TIME + 120_000, p24: 40, p48: 85, announcement: null };
+      store.updateSettings(
+        { ...store.getSettings(), notifyBankedGrant: true },
+        dippedSnapshot,
+      );
+      expect(store.getState().latched48h).toBe(true);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

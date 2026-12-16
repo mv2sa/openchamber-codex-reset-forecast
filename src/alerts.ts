@@ -42,6 +42,7 @@ export const EMPTY_ALERT_STATE: Readonly<AlertState> = Object.freeze({
 });
 
 export type PlannedNotification = {
+  kind: 'global' | '24h' | '48h' | 'banked';
   request: GuestNotifyRequest;
   onDelivered: (state: AlertState) => AlertState;
 };
@@ -173,6 +174,7 @@ export function planNotifications(
         ? `Expected by ${formatUtc(announcement.deadlineMs)} · As of ${asOf} · codex-reset.com`
         : `As of ${asOf} · codex-reset.com`;
       notifications.push({
+        kind: 'global',
         request: {
           title: 'Global reset announced',
           body,
@@ -190,6 +192,7 @@ export function planNotifications(
     // 2. Probability thresholds (24h escalates over 48h; simultaneous crossing emits only 24h).
     if (settings.notify24h && !next.latched24h && snapshot.p24 >= settings.threshold) {
       notifications.push({
+        kind: '24h',
         request: {
           title: `Reset likely within 24h (${snapshot.p24}%)`,
           body: `Next 24h: ${snapshot.p24}% · Next 48h: ${snapshot.p48}% · As of ${asOf} · codex-reset.com`,
@@ -203,6 +206,7 @@ export function planNotifications(
       });
     } else if (settings.notify48h && !next.latched48h && snapshot.p48 >= settings.threshold) {
       notifications.push({
+        kind: '48h',
         request: {
           title: `Reset likely within 48h (${snapshot.p48}%)`,
           body: `Next 48h: ${snapshot.p48}% · Next 24h: ${snapshot.p24}% · As of ${asOf} · codex-reset.com`,
@@ -224,6 +228,7 @@ export function planNotifications(
         ? `Expected by ${formatUtc(announcement.deadlineMs)} · Eligibility varies by account · codex-reset.com`
         : 'Eligibility varies by account · codex-reset.com';
       notifications.push({
+        kind: 'banked',
         request: {
           title: 'Banked reset grant announced',
           body,
@@ -238,6 +243,20 @@ export function planNotifications(
   }
 
   return { nextState: next, notifications };
+}
+
+function isPlannedNotificationStillEligible(
+  item: PlannedNotification,
+  settings: AlertSettings,
+  snapshot: ForecastSnapshot,
+): boolean {
+  if (!settings.enabled) return false;
+  switch (item.kind) {
+    case 'global': return settings.notifyGlobalReset;
+    case 'banked': return settings.notifyBankedGrant;
+    case '24h': return settings.notify24h && snapshot.p24 >= settings.threshold;
+    case '48h': return settings.notify48h && snapshot.p48 >= settings.threshold;
+  }
 }
 
 type ReadStoreResult<T> =
@@ -323,7 +342,25 @@ export function createAlertStore({
   let state: AlertState = initialState.value;
   let settingsUnreadable = !initialSettings.ok;
   let stateUnreadable = !initialState.ok;
+  let stateDirty = false;
+  let settingsRevision = 0;
   let queue: Promise<void> = Promise.resolve();
+
+  const saveStateSafe = (next: AlertState): boolean => {
+    const changed = JSON.stringify(next) !== JSON.stringify(state);
+    state = next;
+    if (changed) stateDirty = true;
+    if (!stateDirty) return true;
+    try {
+      writeJsonFileAtomic(stateFile, state);
+      stateDirty = false;
+      stateUnreadable = false;
+      return true;
+    } catch {
+      /* Retain stateDirty so future ticks retry persistence and fail closed until durable. */
+      return false;
+    }
+  };
 
   const tryRecoverStorage = (): boolean => {
     if (settingsUnreadable) {
@@ -340,47 +377,48 @@ export function createAlertStore({
         stateUnreadable = false;
       }
     }
-    return !settingsUnreadable && !stateUnreadable;
-  };
-
-  const saveStateSafe = (next: AlertState): void => {
-    const changed = JSON.stringify(next) !== JSON.stringify(state);
-    state = next;
-    if (!changed) return;
-    try {
-      writeJsonFileAtomic(stateFile, state);
-      stateUnreadable = false;
-    } catch {
-      /* Alert state persistence failures must not fail quota reads. */
-    }
+    if (settingsUnreadable || stateUnreadable) return false;
+    if (stateDirty) return saveStateSafe(state);
+    return true;
   };
 
   const evaluate = (observation: ForecastObservation, atMs: number = now()): Promise<void> => {
     const run = queue.catch(() => undefined).then(async () => {
-      // Fail closed on transient storage errors so we never override an opt-out or spam duplicates.
+      // Fail closed on transient storage or pending state-write failures so we never
+      // override an opt-out or send duplicate alerts without a durable latch.
       if (!tryRecoverStorage()) return;
+      const planRevision = settingsRevision;
       const plan = planNotifications(observation, settings, state, atMs);
-      saveStateSafe(plan.nextState);
+      if (!saveStateSafe(plan.nextState)) return;
       for (const item of plan.notifications) {
+        if (stateDirty) break;
+        if (settingsRevision !== planRevision && !isPlannedNotificationStillEligible(item, settings, observation.snapshot)) {
+          continue;
+        }
+        const dispatchRevision = settingsRevision;
         try {
           const result = await notify(item.request);
           if (result.delivered) {
-            saveStateSafe({
+            let nextDelivered: AlertState = {
               ...item.onDelivered(state),
               lastNotifiedAtMs: atMs,
               lastDeliveryStatus: 'delivered',
-            });
+            };
+            if (settingsRevision !== dispatchRevision) {
+              nextDelivered = reconcileStateForSettingsChange(nextDelivered, settings, observation.snapshot);
+            }
+            if (!saveStateSafe(nextDelivered)) break;
           } else {
-            saveStateSafe({
+            if (!saveStateSafe({
               ...state,
               lastDeliveryStatus: 'muted',
-            });
+            })) break;
           }
         } catch {
-          saveStateSafe({
+          if (!saveStateSafe({
             ...state,
             lastDeliveryStatus: 'error',
-          });
+          })) break;
         }
       }
     });
@@ -391,10 +429,12 @@ export function createAlertStore({
   const updateSettings = (next: AlertSettings, currentSnapshot: ForecastSnapshot | null): AlertSettings => {
     const validated = parseAlertSettings(next);
     if (!validated) throw new Error('Invalid alert settings');
+    const thresholdChanged = validated.threshold !== settings.threshold;
     writeJsonFileAtomic(settingsFile, validated);
     settings = validated;
     settingsUnreadable = false;
-    if (!stateUnreadable) {
+    settingsRevision += 1;
+    if (thresholdChanged && !stateUnreadable) {
       const reconciled = reconcileStateForSettingsChange(state, validated, currentSnapshot);
       saveStateSafe(reconciled);
     }

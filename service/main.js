@@ -730,6 +730,7 @@ function planNotifications(observation, settings, state, nowMs) {
     if (settings.notifyGlobalReset && next.notifiedGlobalKey !== key) {
       const body = announcement.deadlineMs !== null ? `Expected by ${formatUtc(announcement.deadlineMs)} · As of ${asOf} · codex-reset.com` : `As of ${asOf} · codex-reset.com`;
       notifications.push({
+        kind: "global",
         request: {
           title: "Global reset announced",
           body,
@@ -746,6 +747,7 @@ function planNotifications(observation, settings, state, nowMs) {
   } else if (!announcement || !announcement.replacesOdds) {
     if (settings.notify24h && !next.latched24h && snapshot.p24 >= settings.threshold) {
       notifications.push({
+        kind: "24h",
         request: {
           title: `Reset likely within 24h (${snapshot.p24}%)`,
           body: `Next 24h: ${snapshot.p24}% · Next 48h: ${snapshot.p48}% · As of ${asOf} · codex-reset.com`,
@@ -759,6 +761,7 @@ function planNotifications(observation, settings, state, nowMs) {
       });
     } else if (settings.notify48h && !next.latched48h && snapshot.p48 >= settings.threshold) {
       notifications.push({
+        kind: "48h",
         request: {
           title: `Reset likely within 48h (${snapshot.p48}%)`,
           body: `Next 48h: ${snapshot.p48}% · Next 24h: ${snapshot.p24}% · As of ${asOf} · codex-reset.com`,
@@ -776,6 +779,7 @@ function planNotifications(observation, settings, state, nowMs) {
     if (settings.notifyBankedGrant && next.notifiedBankedKey !== key) {
       const body = announcement.deadlineMs !== null ? `Expected by ${formatUtc(announcement.deadlineMs)} · Eligibility varies by account · codex-reset.com` : "Eligibility varies by account · codex-reset.com";
       notifications.push({
+        kind: "banked",
         request: {
           title: "Banked reset grant announced",
           body,
@@ -789,6 +793,20 @@ function planNotifications(observation, settings, state, nowMs) {
     }
   }
   return { nextState: next, notifications };
+}
+function isPlannedNotificationStillEligible(item, settings, snapshot) {
+  if (!settings.enabled)
+    return false;
+  switch (item.kind) {
+    case "global":
+      return settings.notifyGlobalReset;
+    case "banked":
+      return settings.notifyBankedGrant;
+    case "24h":
+      return settings.notify24h && snapshot.p24 >= settings.threshold;
+    case "48h":
+      return settings.notify48h && snapshot.p48 >= settings.threshold;
+  }
 }
 function readJsonFile(file, parse, fallback) {
   let size;
@@ -864,7 +882,25 @@ function createAlertStore({
   let state = initialState.value;
   let settingsUnreadable = !initialSettings.ok;
   let stateUnreadable = !initialState.ok;
+  let stateDirty = false;
+  let settingsRevision = 0;
   let queue = Promise.resolve();
+  const saveStateSafe = (next) => {
+    const changed = JSON.stringify(next) !== JSON.stringify(state);
+    state = next;
+    if (changed)
+      stateDirty = true;
+    if (!stateDirty)
+      return true;
+    try {
+      writeJsonFileAtomic(stateFile, state);
+      stateDirty = false;
+      stateUnreadable = false;
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const tryRecoverStorage = () => {
     if (settingsUnreadable) {
       const retry = readJsonFile(settingsFile, parseAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
@@ -880,17 +916,11 @@ function createAlertStore({
         stateUnreadable = false;
       }
     }
-    return !settingsUnreadable && !stateUnreadable;
-  };
-  const saveStateSafe = (next) => {
-    const changed = JSON.stringify(next) !== JSON.stringify(state);
-    state = next;
-    if (!changed)
-      return;
-    try {
-      writeJsonFileAtomic(stateFile, state);
-      stateUnreadable = false;
-    } catch {}
+    if (settingsUnreadable || stateUnreadable)
+      return false;
+    if (stateDirty)
+      return saveStateSafe(state);
+    return true;
   };
   const evaluate = (observation, atMs = now()) => {
     const run = queue.catch(() => {
@@ -898,28 +928,43 @@ function createAlertStore({
     }).then(async () => {
       if (!tryRecoverStorage())
         return;
+      const planRevision = settingsRevision;
       const plan = planNotifications(observation, settings, state, atMs);
-      saveStateSafe(plan.nextState);
+      if (!saveStateSafe(plan.nextState))
+        return;
       for (const item of plan.notifications) {
+        if (stateDirty)
+          break;
+        if (settingsRevision !== planRevision && !isPlannedNotificationStillEligible(item, settings, observation.snapshot)) {
+          continue;
+        }
+        const dispatchRevision = settingsRevision;
         try {
           const result = await notify(item.request);
           if (result.delivered) {
-            saveStateSafe({
+            let nextDelivered = {
               ...item.onDelivered(state),
               lastNotifiedAtMs: atMs,
               lastDeliveryStatus: "delivered"
-            });
+            };
+            if (settingsRevision !== dispatchRevision) {
+              nextDelivered = reconcileStateForSettingsChange(nextDelivered, settings, observation.snapshot);
+            }
+            if (!saveStateSafe(nextDelivered))
+              break;
           } else {
-            saveStateSafe({
+            if (!saveStateSafe({
               ...state,
               lastDeliveryStatus: "muted"
-            });
+            }))
+              break;
           }
         } catch {
-          saveStateSafe({
+          if (!saveStateSafe({
             ...state,
             lastDeliveryStatus: "error"
-          });
+          }))
+            break;
         }
       }
     });
@@ -930,10 +975,12 @@ function createAlertStore({
     const validated = parseAlertSettings(next);
     if (!validated)
       throw new Error("Invalid alert settings");
+    const thresholdChanged = validated.threshold !== settings.threshold;
     writeJsonFileAtomic(settingsFile, validated);
     settings = validated;
     settingsUnreadable = false;
-    if (!stateUnreadable) {
+    settingsRevision += 1;
+    if (thresholdChanged && !stateUnreadable) {
       const reconciled = reconcileStateForSettingsChange(state, validated, currentSnapshot);
       saveStateSafe(reconciled);
     }
