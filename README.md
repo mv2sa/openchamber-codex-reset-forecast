@@ -10,17 +10,28 @@ Data: [codex-reset.com](https://codex-reset.com/). Desktop and mobile in OpenCha
 
 The extension comes prebuilt. You don't need an OpenAI login or API key.
 
-1. In OpenChamber 2.10.0 or later, open **Settings → Extensions**.
+1. In OpenChamber 2.10.2 or later, open **Settings → Extensions**.
 2. Paste this address into **Folder, ZIP, or URL** and choose **Add**:
 
    ```text
    https://github.com/mv2sa/openchamber-codex-reset-forecast
    ```
 
-   Or download the [prebuilt v0.2.0 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.2.0/openchamber-codex-reset-forecast-0.2.0.zip) and drop it onto the same field.
-3. Review **Run a local service**. The service has the full permissions of the user running OpenChamber on the host. Choose **Allow and enable** only if you trust the extension.
+   Or download the [prebuilt v0.3.0 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.3.0/openchamber-codex-reset-forecast-0.3.0.zip) and drop it onto the same field.
+3. Review **Run a local service** (with hourly scheduled check) and **Send notifications**. The service has the full permissions of the user running OpenChamber on the host. Choose **Allow and enable** only if you trust the extension.
+4. To receive desktop and phone alerts, turn on **Codex reset forecast** under **Settings → Notifications** (OpenChamber starts every extension muted).
 
-On desktop, open **Work Status → Usage**. On mobile web, tap the context ring. If the forecast is hidden, turn on **Settings → Usage → Codex reset forecast → Show in work status panel**. To disable or remove the extension, return to **Settings → Extensions**.
+On desktop, open **Work Status → Usage** for the Usage card, or **Extension pages → Codex reset forecast** to view the forecast and configure notifications. On mobile web, tap the context ring for Usage or open **Codex reset forecast** from the sessions **More** menu. If the forecast is hidden in Usage, turn on **Settings → Usage → Codex reset forecast → Show in work status panel**. To disable or remove the extension, return to **Settings → Extensions**.
+
+## Notifications
+
+Open **Extension pages → Codex reset forecast** to configure reset alerts:
+
+- **Threshold (default 80%, configurable 1–100%):** Alerts when the **Next 48h** forecast crosses your threshold, then escalates to a **24h** alert on the same notification tag if **Next 24h** reaches the threshold. If both cross at the same time, only the 24-hour alert is sent (showing both estimates).
+- **Anti-spam re-arming:** Each window stays latched after firing until its probability drops at least 10 percentage points below your threshold or a confirmed reset advances `last_reset_at`.
+- **Official announcements:** Toggle alerts for active **Global reset** commitments (replacing the forecast alert tag) and **Banked grant** announcements (separate tag).
+- **Test notification:** Use **Send test notification** on the settings page to verify that **Settings → Notifications → Codex reset forecast** is enabled.
+- **Unsaved changes guard:** Leaving the page with unsaved notification settings prompts before discarding your edits via OpenChamber's `pageDirtyGuard`.
 
 ## Read the forecast
 
@@ -36,7 +47,7 @@ Announcement types and deadlines use optional details in the tracker's response.
 
 ## Refreshes and outages
 
-OpenChamber normally refreshes **Usage** every 3 minutes while it's visible. The extension has no background timer. Even if you refresh more often, each installation contacts the tracker at most once per minute. The extension honors `Retry-After` when the tracker asks it to wait longer.
+OpenChamber normally refreshes **Usage** every 3 minutes while it's visible. When notifications are enabled, the extension also registers an hourly OpenChamber `service.schedule` check (`0 * * * *`) so alerts can fire even when **Usage** is closed; scheduled ticks skip contacting the tracker when notifications are turned off or when a fresh forecast was already cached within the last 55 minutes. Even if you refresh more often, each installation contacts the tracker at most once per minute and honors `Retry-After` when the tracker asks it to wait longer.
 
 If a refresh fails, the card marks the last valid forecast **Stale** and shows its age. The estimates still refer to the time under **As of**. A saved announcement doesn't confirm that a reset took place.
 
@@ -92,6 +103,6 @@ bun install --frozen-lockfile --ignore-scripts
 bun run check
 ```
 
-The check rebuilds `service/main.js`, checks its syntax, runs offline tests, validates the extension with the SDK, and verifies the ZIP and staged install folder. Commit the generated service with its source so repository and folder installs need no build step.
+The check rebuilds `service/main.js` and `page/main.js`, checks their syntax, runs offline tests, validates the extension with the SDK, and verifies the ZIP and staged install folder. Commit the generated bundles with their source so repository and folder installs need no build step.
 
-For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.2.0.zip` makes a separate copy, so later edits in the repository won't change the running extension.
+For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.3.0.zip` makes a separate copy, so later edits in the repository won't change the running extension.

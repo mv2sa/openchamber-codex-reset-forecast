@@ -36,5 +36,5 @@ jobs:
       - name: Run build, syntax, offline tests, SDK check, and package check
         run: bun run check
 
-      - name: Verify committed service bundle matches build output
-        run: git diff --exit-code -- service/main.js
+      - name: Verify committed bundles match build output
+        run: git diff --exit-code -- service/main.js page/main.js

@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createService, createTracker, startService } from '../src/tracker';
+import { DEFAULT_ALERT_SETTINGS } from '../src/alerts-contract';
 
 const map = (_payload: unknown, now: number) => ({
   ok: true as const, configured: true, usage: { windows: {} }, planLabel: String(now),
@@ -55,7 +56,7 @@ describe('service', () => {
       expect(url).toBe('https://codex-reset.com/api/forecast');
       expect(options?.method).toBe('GET');
       expect(options?.redirect).toBe('error');
-      expect(options?.headers).toEqual({ accept: 'application/json', 'user-agent': 'openchamber-codex-reset-forecast/0.2.0 (+https://github.com/mv2sa)' });
+      expect(options?.headers).toEqual({ accept: 'application/json', 'user-agent': 'openchamber-codex-reset-forecast/0.3.0 (+https://github.com/mv2sa)' });
       expect(options?.signal).toBeDefined();
       return pending;
     } });
@@ -228,5 +229,85 @@ describe('service', () => {
     time++;
     await tracker();
     expect(calls).toBe(2);
+  });
+
+  test('serves authenticated /schedule, /state, /settings, /refresh, /test-notify and rejects Origin headers', async () => {
+    let settings = { ...DEFAULT_ALERT_SETTINGS };
+    let scheduledRuns = 0;
+    let refreshed = 0;
+    const makeState = () => ({
+      forecast: { snapshot: null, stale: true, expired: true, ageMs: null, reason: null, nowMs: 1_700_000_000_000 },
+      settings: { ...settings },
+      alertState: { latched48h: false, latched24h: false, lastNotifiedAtMs: null, lastDeliveryStatus: null },
+    });
+    server = createService('secret', {
+      map,
+      fetch: async () => Response.json({}),
+      runSchedule: async () => { scheduledRuns += 1; return { ok: true }; },
+      readState: async () => makeState(),
+      saveSettings: async (next) => { settings = { ...next }; return makeState(); },
+      refreshState: async () => { refreshed += 1; return makeState(); },
+      testNotify: async () => ({ delivered: true, alertState: makeState().alertState }),
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    const url = `http://127.0.0.1:${address.port}`;
+    const auth = { authorization: 'Bearer secret' };
+
+    // Rejects Origin-bearing requests.
+    expect((await fetch(`${url}/health`, { headers: { ...auth, origin: 'https://evil.example' } })).status).toBe(403);
+
+    // Schedule validation & execution.
+    expect((await fetch(`${url}/schedule`, {
+      method: 'POST', headers: auth, body: JSON.stringify({ v: 1, requestId: 'r1', id: 'wrong-id', at: 1_700_000_000_000 }),
+    })).status).toBe(400);
+    expect((await fetch(`${url}/schedule`, {
+      method: 'POST', headers: auth, body: JSON.stringify({ v: 1, requestId: 'r2', id: 'forecast-check', at: 1_700_000_000_000 }),
+    })).status).toBe(200);
+    expect(scheduledRuns).toBe(1);
+
+    // State read & settings validation.
+    const stateResp = await fetch(`${url}/state`, { headers: auth });
+    expect(stateResp.status).toBe(200);
+    expect((await stateResp.json()).settings.threshold).toBe(80);
+
+    expect((await fetch(`${url}/settings`, {
+      method: 'PUT', headers: auth, body: JSON.stringify({ ...DEFAULT_ALERT_SETTINGS, threshold: 0 }),
+    })).status).toBe(400);
+    const saveResp = await fetch(`${url}/settings`, {
+      method: 'PUT', headers: auth, body: JSON.stringify({ ...DEFAULT_ALERT_SETTINGS, threshold: 75 }),
+    });
+    expect(saveResp.status).toBe(200);
+    expect((await saveResp.json()).settings.threshold).toBe(75);
+
+    // Refresh & test notification.
+    expect((await fetch(`${url}/refresh`, { method: 'POST', headers: auth, body: '{}' })).status).toBe(200);
+    expect(refreshed).toBe(1);
+    const testResp = await fetch(`${url}/test-notify`, { method: 'POST', headers: auth, body: '{}' });
+    expect(testResp.status).toBe(200);
+    expect((await testResp.json()).delivered).toBe(true);
+  });
+
+  test('fails closed with 500 on /state, /refresh, and /settings when storage is unavailable', async () => {
+    const failStorage = async () => { throw new Error('Service storage unavailable'); };
+    server = createService('secret', {
+      map,
+      fetch: async () => Response.json({}),
+      readState: failStorage,
+      refreshState: failStorage,
+      saveSettings: failStorage,
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    const url = `http://127.0.0.1:${address.port}`;
+    const auth = { authorization: 'Bearer secret' };
+
+    expect((await fetch(`${url}/state`, { headers: auth })).status).toBe(500);
+    expect((await fetch(`${url}/refresh`, { method: 'POST', headers: auth, body: '{}' })).status).toBe(500);
+    expect((await fetch(`${url}/settings`, {
+      method: 'PUT', headers: auth, body: JSON.stringify(DEFAULT_ALERT_SETTINGS),
+    })).status).toBe(500);
   });
 });

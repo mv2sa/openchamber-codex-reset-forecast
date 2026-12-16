@@ -24,7 +24,13 @@ export type ForecastSnapshot = {
   announcement: Announcement | null;
 };
 
-type ParseResult = { ok: true; snapshot: ForecastSnapshot } | { ok: false; error: string };
+export type ForecastObservation = {
+  snapshot: ForecastSnapshot;
+  lastResetAtMs: number | null;
+  announcementKey: string | null;
+};
+
+type ParseResult = { ok: true; observation: ForecastObservation } | { ok: false; error: string };
 
 const isObj = (v: unknown): v is Obj => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isEpochMs = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS;
@@ -66,12 +72,12 @@ const parseIsoMs = (v: unknown): number | null => {
   return day.getUTCFullYear() === Number(m[1]) && day.getUTCMonth() + 1 === Number(m[2]) && day.getUTCDate() === Number(m[3]) ? ms : null;
 };
 
-const formatUtc = (ms: number): string => {
+export const formatUtc = (ms: number): string => {
   const d = new Date(ms);
   return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} UTC`;
 };
 
-const formatAge = (ageMs: number): string => {
+export const formatAge = (ageMs: number): string => {
   const mins = Math.floor(Math.max(0, ageMs) / 60_000);
   if (mins < 1) return '<1m old';
   if (mins < 60) return `${mins}m old`;
@@ -128,7 +134,7 @@ const isSupersededByOpportunity = (outlook: Obj | null, atMs: number, kind: Rese
   return !Array.isArray(types) || types.length === 0 || types.includes(kind);
 };
 
-const resolveAnnouncement = (payload: Obj, lastResetAtMs: number | null, nowMs: number): Announcement | null => {
+const resolveAnnouncement = (payload: Obj, lastResetAtMs: number | null, nowMs: number): { announcement: Announcement; key: string } | null => {
   const rawOutlook = isObj(payload.reset_outlook) ? payload.reset_outlook : null;
   const freshOutlook = readFreshOutlook(rawOutlook, nowMs);
   const outlookUsable = freshOutlook !== null && (freshOutlook.mode === undefined || freshOutlook.mode === 'announced');
@@ -186,7 +192,10 @@ const resolveAnnouncement = (payload: Obj, lastResetAtMs: number | null, nowMs: 
   if (alert.suppressed) return null;
 
   const deadlineMs = readDeadline(signal.window, base.atMs) ?? alert.deadlineMs ?? readDeadline(extraWindow, base.atMs);
-  return { kind, deadlineMs, replacesOdds };
+  return {
+    announcement: { kind, deadlineMs, replacesOdds },
+    key: `${kind}:${base.atMs}:${deadlineMs ?? 'none'}`,
+  };
 };
 
 const parseForecast = (payload: unknown, nowMs: number): ParseResult => {
@@ -214,13 +223,18 @@ const parseForecast = (payload: unknown, nowMs: number): ParseResult => {
     return { ok: false, error: 'Forecast data is invalid' };
   }
 
+  const resolved = resolveAnnouncement(payload, lastResetAtMs, nowMs);
   return {
     ok: true,
-    snapshot: {
-      updatedAtMs,
-      p24,
-      p48,
-      announcement: resolveAnnouncement(payload, lastResetAtMs, nowMs),
+    observation: {
+      snapshot: {
+        updatedAtMs,
+        p24,
+        p48,
+        announcement: resolved?.announcement ?? null,
+      },
+      lastResetAtMs,
+      announcementKey: resolved?.key ?? null,
     },
   };
 };
@@ -246,9 +260,14 @@ export function isValidSnapshot(value: unknown): value is ForecastSnapshot {
   return deadlineMs === null || isEpochMs(deadlineMs);
 }
 
+export function forecastObservation(payload: unknown, nowMs: number): ForecastObservation | null {
+  const parsed = parseForecast(payload, nowMs);
+  return parsed.ok ? parsed.observation : null;
+}
+
 export function forecastSnapshot(payload: unknown, nowMs: number): ForecastSnapshot | null {
   const parsed = parseForecast(payload, nowMs);
-  return parsed.ok ? parsed.snapshot : null;
+  return parsed.ok ? parsed.observation.snapshot : null;
 }
 
 export function renderSnapshot(
@@ -292,5 +311,5 @@ export function renderSnapshot(
 
 export function forecastUsage(payload: unknown, nowMs: number): QuotaProviderUsageData {
   const parsed = parseForecast(payload, nowMs);
-  return parsed.ok ? renderSnapshot(parsed.snapshot, nowMs, false) : fail(parsed.error);
+  return parsed.ok ? renderSnapshot(parsed.observation.snapshot, nowMs, false) : fail(parsed.error);
 }

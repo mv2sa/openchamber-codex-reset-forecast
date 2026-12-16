@@ -2,17 +2,45 @@ import http from 'node:http';
 import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
-import { readQuotaProviderRequest, type QuotaProviderUsageData } from '@openchamber/sdk';
+import {
+  SERVICE_SCHEDULE_PATH,
+  readQuotaProviderRequest,
+  readServiceScheduleRequest,
+  type QuotaProviderUsageData,
+  type ServiceScheduleRequest,
+} from '@openchamber/sdk';
+import {
+  parseAlertSettings,
+  type AlertSettings,
+  type ServiceStateResponse,
+  type TestNotifyResponse,
+} from './alerts-contract';
 
 const API = 'https://codex-reset.com/api/forecast';
 const PROVIDER = 'ext-codex-reset-forecast';
+const USER_AGENT = 'openchamber-codex-reset-forecast/0.3.0 (+https://github.com/mv2sa)';
+const SCHEDULE_ID = 'forecast-check';
 const MAX_BODY = 16_384;
 const MAX_RESPONSE = 1_000_000;
 const INTERVAL = 60_000;
+const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 
-type Mapper = (payload: unknown, nowMs: number) => QuotaProviderUsageData;
-type Dependencies = { fetch?: typeof fetch; now?: () => number; map: Mapper; dataDir?: string };
-type ServiceDependencies = Dependencies | { readUsage: () => Promise<QuotaProviderUsageData> };
+type Mapper = (payload: unknown, nowMs: number, freshFetch: boolean) => QuotaProviderUsageData;
+type Dependencies = {
+  fetch?: typeof fetch;
+  now?: () => number;
+  map: Mapper;
+  dataDir?: string;
+  fetchTimeoutMs?: number;
+};
+type ExtraServiceHandlers = {
+  runSchedule?: (request: ServiceScheduleRequest) => Promise<{ ok: true; skipped?: string }>;
+  readState?: () => Promise<ServiceStateResponse>;
+  saveSettings?: (settings: AlertSettings) => Promise<ServiceStateResponse>;
+  refreshState?: () => Promise<ServiceStateResponse>;
+  testNotify?: () => Promise<TestNotifyResponse>;
+};
+type ServiceDependencies = (Dependencies | { readUsage: () => Promise<QuotaProviderUsageData> }) & ExtraServiceHandlers;
 
 const failure = (error: string): QuotaProviderUsageData => ({ configured: true, ok: false, usage: null, error });
 
@@ -45,7 +73,13 @@ async function readResponse(response: Response): Promise<unknown> {
   }
 }
 
-export function createTracker({ fetch: request = fetch, now = Date.now, map, dataDir }: Dependencies) {
+export function createTracker({
+  fetch: request = fetch,
+  now = Date.now,
+  map,
+  dataDir,
+  fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+}: Dependencies) {
   let nextAttempt = -Infinity;
   let unknownDeadline = false;
   const file = dataDir === undefined ? undefined : join(dataDir, 'forecast-cooldown');
@@ -81,6 +115,8 @@ export function createTracker({ fetch: request = fetch, now = Date.now, map, dat
   let current: Promise<void> | undefined;
   let payload: unknown;
   let hasPayload = false;
+  let fetchSeq = 0;
+  let lastMappedSeq = 0;
   let lastError = 'Forecast retry pending';
   let storageFailed = false;
 
@@ -88,9 +124,9 @@ export function createTracker({ fetch: request = fetch, now = Date.now, map, dat
     try {
       const response = await request(API, {
         method: 'GET',
-        headers: { accept: 'application/json', 'user-agent': 'openchamber-codex-reset-forecast/0.2.0 (+https://github.com/mv2sa)' },
+        headers: { accept: 'application/json', 'user-agent': USER_AGENT },
         redirect: 'error',
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(fetchTimeoutMs),
       });
       if (response.status === 429 || response.status === 503) {
         const at = now();
@@ -111,6 +147,7 @@ export function createTracker({ fetch: request = fetch, now = Date.now, map, dat
       }
       payload = await readResponse(response);
       hasPayload = true;
+      fetchSeq += 1;
     } catch {
       hasPayload = false;
       payload = undefined;
@@ -139,7 +176,9 @@ export function createTracker({ fetch: request = fetch, now = Date.now, map, dat
     if (current) await current;
     if (storageFailed) return failure('Forecast storage unavailable');
     if (!hasPayload) return failure(lastError);
-    try { return map(payload, now()); }
+    const freshFetch = fetchSeq !== lastMappedSeq;
+    lastMappedSeq = fetchSeq;
+    try { return map(payload, now(), freshFetch); }
     catch { return failure('Invalid forecast data'); }
   };
 }
@@ -149,42 +188,113 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+function readBoundedBody(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  onBody: (raw: string) => void,
+): void {
+  let size = 0;
+  const chunks: Buffer[] = [];
+  req.on('data', (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > MAX_BODY) {
+      if (!res.headersSent) send(res, 413, { error: 'request too large' });
+      req.resume();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    if (size > MAX_BODY || res.headersSent) return;
+    onBody(Buffer.concat(chunks).toString('utf8'));
+  });
+  req.on('error', () => { if (!res.headersSent) send(res, 400, { error: 'invalid request' }); });
+}
+
 export function createService(token: string, dependencies: ServiceDependencies): http.Server {
   if (!token) throw new Error('Service configuration unavailable');
   const usage = 'readUsage' in dependencies ? dependencies.readUsage : createTracker(dependencies);
   return http.createServer((req, res) => {
+    if (req.headers.origin !== undefined) {
+      send(res, 403, { error: 'forbidden' }); return;
+    }
     if (req.headers.authorization !== `Bearer ${token}`) {
       send(res, 401, { error: 'unauthorized' }); return;
     }
-    if (req.url === '/health' && req.method === 'GET') {
+    const pathname = (req.url ?? '/').split('?')[0];
+    if (pathname === '/health' && req.method === 'GET') {
       send(res, 200, { ok: true }); return;
     }
-    if (req.url !== '/quota' || req.method !== 'POST') {
-      send(res, 404, { error: 'not found' }); return;
+    if (pathname === '/quota' && req.method === 'POST') {
+      readBoundedBody(req, res, (raw) => {
+        let parsed: ReturnType<typeof readQuotaProviderRequest>;
+        try { parsed = readQuotaProviderRequest(raw); }
+        catch { parsed = null; }
+        if (!parsed || parsed.provider !== PROVIDER || Object.keys(parsed.input.credentials).length !== 0) {
+          send(res, 400, { error: 'invalid request' }); return;
+        }
+        void usage().then((data) => send(res, 200, { ok: true, data }))
+          .catch(() => send(res, 200, { ok: true, data: failure('Forecast unavailable') }));
+      });
+      return;
     }
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY) {
-        if (!res.headersSent) send(res, 413, { error: 'request too large' });
-        req.resume();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (size > MAX_BODY) return;
-      let parsed: ReturnType<typeof readQuotaProviderRequest>;
-      try { parsed = readQuotaProviderRequest(Buffer.concat(chunks).toString('utf8')); }
-      catch { parsed = null; }
-      if (!parsed || parsed.provider !== PROVIDER || Object.keys(parsed.input.credentials).length !== 0) {
-        send(res, 400, { error: 'invalid request' }); return;
-      }
-      void usage().then((data) => send(res, 200, { ok: true, data }))
-        .catch(() => send(res, 200, { ok: true, data: failure('Forecast unavailable') }));
-    });
-    req.on('error', () => { if (!res.headersSent) send(res, 400, { error: 'invalid request' }); });
+    if (pathname === SERVICE_SCHEDULE_PATH && req.method === 'POST' && dependencies.runSchedule) {
+      const runSchedule = dependencies.runSchedule;
+      readBoundedBody(req, res, (raw) => {
+        let parsed: ReturnType<typeof readServiceScheduleRequest>;
+        try { parsed = readServiceScheduleRequest(raw); }
+        catch { parsed = null; }
+        if (!parsed || parsed.id !== SCHEDULE_ID) {
+          send(res, 400, { error: 'invalid schedule request' }); return;
+        }
+        void runSchedule(parsed)
+          .then((result) => send(res, 200, result))
+          .catch(() => send(res, 200, { ok: true }));
+      });
+      return;
+    }
+    if (pathname === '/state' && req.method === 'GET' && dependencies.readState) {
+      void dependencies.readState()
+        .then((data) => send(res, 200, data))
+        .catch(() => send(res, 500, { error: 'Could not read forecast state.' }));
+      return;
+    }
+    if (pathname === '/settings' && req.method === 'PUT' && dependencies.saveSettings) {
+      const saveSettings = dependencies.saveSettings;
+      readBoundedBody(req, res, (raw) => {
+        let json: unknown;
+        try { json = JSON.parse(raw); }
+        catch { send(res, 400, { error: 'Invalid JSON payload.' }); return; }
+        const parsed = parseAlertSettings(json);
+        if (!parsed) {
+          send(res, 400, { error: 'Invalid alert settings. Threshold must be an integer between 1 and 100.' });
+          return;
+        }
+        void saveSettings(parsed)
+          .then((data) => send(res, 200, data))
+          .catch(() => send(res, 500, { error: 'Could not save alert settings.' }));
+      });
+      return;
+    }
+    if (pathname === '/refresh' && req.method === 'POST' && dependencies.refreshState) {
+      const refreshState = dependencies.refreshState;
+      readBoundedBody(req, res, () => {
+        void refreshState()
+          .then((data) => send(res, 200, data))
+          .catch(() => send(res, 500, { error: 'Could not refresh forecast.' }));
+      });
+      return;
+    }
+    if (pathname === '/test-notify' && req.method === 'POST' && dependencies.testNotify) {
+      const testNotify = dependencies.testNotify;
+      readBoundedBody(req, res, () => {
+        void testNotify()
+          .then((data) => send(res, 200, data))
+          .catch(() => send(res, 500, { error: 'Could not send test notification.' }));
+      });
+      return;
+    }
+    send(res, 404, { error: 'not found' });
   });
 }
 
