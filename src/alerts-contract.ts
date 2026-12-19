@@ -51,6 +51,7 @@ export type ServiceStateResponse = {
   alertState: AlertStateSummary;
   locale?: string;
   revision?: number;
+  generation?: string;
 };
 
 export type TestNotifyResponse = {
@@ -59,6 +60,7 @@ export type TestNotifyResponse = {
   error?: string;
   alertState: AlertStateSummary;
   revision?: number;
+  generation?: string;
 };
 
 const SETTINGS_KEYS = [
@@ -75,6 +77,8 @@ const isEpochMs = (v: unknown): v is number =>
   typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS;
 const isRevision = (v: unknown): v is number =>
   typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+const isGeneration = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length <= 64;
 const isNonNegFinite = (v: unknown): v is number =>
   typeof v === 'number' && Number.isFinite(v) && v >= 0;
 const isDeliveryStatus = (v: unknown): v is AlertDeliveryStatus =>
@@ -154,6 +158,7 @@ export function parseServiceStateResponse(raw: unknown): ServiceStateResponse | 
   if (!alertState) return null;
 
   if (raw.revision !== undefined && !isRevision(raw.revision)) return null;
+  if (raw.generation !== undefined && !isGeneration(raw.generation)) return null;
   const locale = typeof raw.locale === 'string' && isOpenChamberLocale(raw.locale) ? raw.locale : undefined;
 
   return {
@@ -169,6 +174,7 @@ export function parseServiceStateResponse(raw: unknown): ServiceStateResponse | 
     alertState,
     ...(locale ? { locale } : {}),
     ...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+    ...(raw.generation !== undefined ? { generation: raw.generation } : {}),
   };
 }
 
@@ -180,12 +186,14 @@ export function parseTestNotifyResponse(raw: unknown): TestNotifyResponse | null
   if (raw.reason !== undefined && raw.reason !== 'extension-disabled') return null;
   if (raw.error !== undefined && typeof raw.error !== 'string') return null;
   if (raw.revision !== undefined && !isRevision(raw.revision)) return null;
+  if (raw.generation !== undefined && !isGeneration(raw.generation)) return null;
   return {
     delivered: raw.delivered,
     ...(raw.reason !== undefined ? { reason: raw.reason } : {}),
     ...(raw.error !== undefined ? { error: raw.error } : {}),
     alertState,
     ...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+    ...(raw.generation !== undefined ? { generation: raw.generation } : {}),
   };
 }
 

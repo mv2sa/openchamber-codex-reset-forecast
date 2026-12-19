@@ -295,6 +295,9 @@ var readQuotaProviderRequest = (body) => {
 // node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
+// src/service-runtime.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+
 // src/alerts.ts
 import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -1662,6 +1665,9 @@ function toEmitPayload(state) {
   if (state.revision !== undefined) {
     payload.revision = state.revision;
   }
+  if (state.generation !== undefined) {
+    payload.generation = state.generation;
+  }
   return payload;
 }
 function createServiceRuntime({
@@ -1672,6 +1678,7 @@ function createServiceRuntime({
   fetchTimeoutMs = SCHEDULE_FETCH_TIMEOUT_MS,
   initialLocale
 }) {
+  const generation = randomUUID4();
   let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
   let savedLocaleSeq = 0;
   let localeRefresh = null;
@@ -1746,7 +1753,8 @@ function createServiceRuntime({
       settings: alertStore.getSettings(),
       alertState: alertStore.getStateSummary(),
       locale,
-      revision: stateRevision
+      revision: stateRevision,
+      generation
     };
   };
   const emitForecastUpdated = (state) => {
@@ -1857,7 +1865,7 @@ function createServiceRuntime({
     if (alertStore.isStorageHealthy()) {
       const state = buildState(locale);
       emitForecastUpdated(state);
-      return { ...result, revision: state.revision };
+      return { ...result, revision: state.revision, generation };
     }
     return result;
   };

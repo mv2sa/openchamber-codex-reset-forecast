@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { JsonValue, QuotaProviderUsageData, ServiceHost, ServiceScheduleRequest } from '@openchamber/sdk';
 import { createAlertStore } from './alerts';
 import {
@@ -70,6 +71,9 @@ function toEmitPayload(state: ServiceStateResponse): JsonValue {
   if (state.revision !== undefined) {
     payload.revision = state.revision;
   }
+  if (state.generation !== undefined) {
+    payload.generation = state.generation;
+  }
   return payload;
 }
 
@@ -81,6 +85,7 @@ export function createServiceRuntime({
   fetchTimeoutMs = SCHEDULE_FETCH_TIMEOUT_MS,
   initialLocale,
 }: ServiceRuntimeOptions) {
+  const generation = randomUUID();
   let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
   let savedLocaleSeq = 0;
   let localeRefresh: Promise<void> | null = null;
@@ -164,6 +169,7 @@ export function createServiceRuntime({
       alertState: alertStore.getStateSummary(),
       locale,
       revision: stateRevision,
+      generation,
     };
   };
 
@@ -287,7 +293,7 @@ export function createServiceRuntime({
     if (alertStore.isStorageHealthy()) {
       const state = buildState(locale);
       emitForecastUpdated(state);
-      return { ...result, revision: state.revision };
+      return { ...result, revision: state.revision, generation };
     }
     return result;
   };

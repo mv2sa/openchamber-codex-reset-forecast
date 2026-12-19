@@ -53,6 +53,7 @@ const makeStateResponse = (overrides: {
   lastDeliveryStatus?: 'delivered' | 'muted' | 'error' | null;
   locale?: string;
   revision?: number;
+  generation?: string;
 } = {}): ServiceStateResponse => ({
   forecast: {
     snapshot: {
@@ -82,6 +83,7 @@ const makeStateResponse = (overrides: {
   },
   ...(overrides.locale ? { locale: overrides.locale } : {}),
   ...(overrides.revision !== undefined ? { revision: overrides.revision } : {}),
+  ...(overrides.generation !== undefined ? { generation: overrides.generation } : {}),
 });
 
 let activeServer: Server | undefined;
@@ -193,6 +195,8 @@ describe('Wave 1: live service-to-page push (serviceHost.emit)', () => {
       await resilient.flushAlerts();
       await resilient.flushEmits();
       expect(refreshed.forecast.snapshot?.p24).toBe(50);
+      expect(refreshed.generation).toBeDefined();
+      expect(refreshed.generation).not.toBe(saved.generation);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -308,6 +312,7 @@ describe('Wave 1: dirty-form preservation, revision ordering, and save reconcili
       lastDeliveryStatus: 'delivered',
       lastNotifiedAtMs: BASE_TIME,
       revision: 2,
+      generation: 'gen-1',
     });
     state = applyServiceEvent(state, { topic: FORECAST_UPDATED_TOPIC, data: rev2 }, BASE_TIME, false).state;
     expect(state.lastRevision).toBe(2);
@@ -320,6 +325,7 @@ describe('Wave 1: dirty-form preservation, revision ordering, and save reconcili
       lastDeliveryStatus: null,
       lastNotifiedAtMs: null,
       revision: 1,
+      generation: 'gen-1',
     });
     state = applyFetchedState(state, rev1, BASE_TIME + 5, false);
     expect(state.serviceState?.forecast.snapshot?.p24).toBe(82);
@@ -337,12 +343,14 @@ describe('Wave 1: dirty-form preservation, revision ordering, and save reconcili
         reason: 'extension-disabled',
         alertState: { latched48h: false, latched24h: false, lastNotifiedAtMs: null, lastDeliveryStatus: 'muted' },
         revision: 1,
+        generation: 'gen-1',
       },
       false,
     );
     expect(state.serviceState?.alertState.lastDeliveryStatus).toBe('delivered');
 
-    // Newer test-notify response (revision 3) IS applied.
+    // Newer test-notify response (revision 3) updates alertState and lastAlertRevision ONLY
+    // without advancing the full-state lastRevision floor.
     state = applyTestNotifyResult(
       state,
       {
@@ -350,16 +358,153 @@ describe('Wave 1: dirty-form preservation, revision ordering, and save reconcili
         reason: 'extension-disabled',
         alertState: { latched48h: false, latched24h: false, lastNotifiedAtMs: BASE_TIME, lastDeliveryStatus: 'muted' },
         revision: 3,
+        generation: 'gen-1',
       },
       false,
     );
     expect(state.serviceState?.alertState.lastDeliveryStatus).toBe('muted');
-    expect(state.lastRevision).toBe(3);
+    expect(state.lastAlertRevision).toBe(3);
 
-    // Stale save response (revision 2 < lastRevision 3) must NOT roll back state.
-    const afterStaleSave = applySavedState(state, rev2, BASE_TIME + 20);
-    expect(afterStaleSave.serviceState?.alertState.lastDeliveryStatus).toBe('muted');
+    // Out-of-order full-state opt-out event (revision 2) and full event (revision 3) arriving after partial
+    // /test-notify (revision 3) are BOTH accepted while preserving the newer revision-3 alertState!
+    let optOutState = createInitialPageState();
+    optOutState = applyFetchedState(
+      optOutState,
+      makeStateResponse({ enabled: true, threshold: 80, revision: 1, generation: 'gen-1' }),
+      BASE_TIME,
+      false,
+    );
+    optOutState = applyTestNotifyResult(
+      optOutState,
+      {
+        delivered: true,
+        alertState: { latched48h: false, latched24h: false, lastNotifiedAtMs: BASE_TIME, lastDeliveryStatus: 'delivered' },
+        revision: 3,
+        generation: 'gen-1',
+      },
+      false,
+    );
+    expect(optOutState.lastRevision).toBe(1);
+    expect(optOutState.lastAlertRevision).toBe(3);
+
+    const queuedOptOut = applyServiceEvent(
+      optOutState,
+      {
+        topic: FORECAST_UPDATED_TOPIC,
+        data: makeStateResponse({
+          enabled: false,
+          threshold: 80,
+          lastDeliveryStatus: null,
+          lastNotifiedAtMs: null,
+          revision: 2,
+          generation: 'gen-1',
+        }),
+      },
+      BASE_TIME + 10,
+      false,
+    );
+    expect(queuedOptOut.applied).toBe(true);
+    expect(queuedOptOut.state.savedSettings.enabled).toBe(false);
+    expect(queuedOptOut.state.draft.enabled).toBe(false);
+    expect(queuedOptOut.state.serviceState?.alertState.lastDeliveryStatus).toBe('delivered');
+    expect(queuedOptOut.state.lastRevision).toBe(2);
+
+    const completeRev3 = applyServiceEvent(
+      queuedOptOut.state,
+      {
+        topic: FORECAST_UPDATED_TOPIC,
+        data: makeStateResponse({
+          enabled: false,
+          p24: 77,
+          p48: 88,
+          lastDeliveryStatus: 'delivered',
+          lastNotifiedAtMs: BASE_TIME,
+          revision: 3,
+          generation: 'gen-1',
+        }),
+      },
+      BASE_TIME + 20,
+      false,
+    );
+    expect(completeRev3.applied).toBe(true);
+    expect(completeRev3.state.serviceState?.forecast.snapshot?.p24).toBe(77);
+    expect(completeRev3.state.lastRevision).toBe(3);
+
+    // Stale save response (revision 2 < full-state lastRevision 3) must NOT roll back state.
+    const afterStaleSave = applySavedState(
+      completeRev3.state,
+      makeStateResponse({ enabled: true, p24: 10, p48: 20, revision: 2, generation: 'gen-1' }),
+      BASE_TIME + 30,
+    );
+    expect(afterStaleSave.savedSettings.enabled).toBe(false);
+    expect(afterStaleSave.serviceState?.forecast.snapshot?.p24).toBe(77);
     expect(afterStaleSave.lastRevision).toBe(3);
+  });
+
+  test('accepts respawned service generation with reset revision counter and rejects delayed events from retired generations', () => {
+    let state = createInitialPageState();
+    state = applyFetchedState(
+      state,
+      makeStateResponse({ p24: 20, p48: 40, threshold: 80, revision: 12, generation: 'gen-1' }),
+      BASE_TIME,
+      false,
+    );
+    expect(state.currentGeneration).toBe('gen-1');
+    expect(state.lastRevision).toBe(12);
+
+    // Service restarts as gen-2 with counter reset to revision 1 -> accepted immediately!
+    const afterRestart = applyServiceEvent(
+      state,
+      {
+        topic: FORECAST_UPDATED_TOPIC,
+        data: makeStateResponse({ p24: 85, p48: 92, threshold: 70, revision: 1, generation: 'gen-2' }),
+      },
+      BASE_TIME + 60_000,
+      false,
+    );
+    expect(afterRestart.applied).toBe(true);
+    state = afterRestart.state;
+    expect(state.currentGeneration).toBe('gen-2');
+    expect(state.retiredGenerations).toEqual(['gen-1']);
+    expect(state.lastRevision).toBe(1);
+    expect(state.serviceState?.forecast.snapshot?.p24).toBe(85);
+    expect(state.savedSettings.threshold).toBe(70);
+
+    // Delayed event or fetch response from retired gen-1 (even with revision 99) is rejected!
+    const delayedEvent = applyServiceEvent(
+      state,
+      {
+        topic: FORECAST_UPDATED_TOPIC,
+        data: makeStateResponse({ p24: 10, p48: 15, threshold: 80, revision: 99, generation: 'gen-1' }),
+      },
+      BASE_TIME + 65_000,
+      false,
+    );
+    expect(delayedEvent.applied).toBe(false);
+    expect(delayedEvent.state.serviceState?.forecast.snapshot?.p24).toBe(85);
+
+    const delayedFetch = applyFetchedState(
+      state,
+      makeStateResponse({ p24: 10, p48: 15, threshold: 80, revision: 99, generation: 'gen-1' }),
+      BASE_TIME + 66_000,
+      false,
+    );
+    expect(delayedFetch.serviceState?.forecast.snapshot?.p24).toBe(85);
+    expect(delayedFetch.currentGeneration).toBe('gen-2');
+
+    // Delayed /test-notify from retired gen-1 is also rejected.
+    const delayedNotify = applyTestNotifyResult(
+      state,
+      {
+        delivered: false,
+        reason: 'extension-disabled',
+        alertState: { latched48h: false, latched24h: false, lastNotifiedAtMs: null, lastDeliveryStatus: 'muted' },
+        revision: 99,
+        generation: 'gen-1',
+      },
+      false,
+    );
+    expect(delayedNotify.serviceState?.alertState.lastDeliveryStatus).toBeNull();
   });
 
   test('retains remote settings arriving during save and reconciles them on both save success and save failure', () => {
