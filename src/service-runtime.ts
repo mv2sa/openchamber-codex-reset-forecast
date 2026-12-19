@@ -3,12 +3,13 @@ import type { JsonValue, QuotaProviderUsageData, ServiceHost, ServiceScheduleReq
 import { createAlertStore } from './alerts';
 import {
   FORECAST_UPDATED_TOPIC,
-  type AlertSettings,
+  type AlertSettingsUpdate,
   type ServiceStateResponse,
   type TestNotifyResponse,
 } from './alerts-contract';
 import { createForecastController } from './cache';
 import { DEFAULT_LOCALE, normalizeLocale } from './locale';
+import { getHostTimeZone } from './timezone';
 import type { ServiceRequestContext } from './tracker';
 
 export const SCHEDULE_RECENT_WINDOW_MS = 55 * 60_000;
@@ -57,6 +58,7 @@ function toEmitPayload(state: ServiceStateResponse): JsonValue {
       notify24h: state.settings.notify24h,
       notifyGlobalReset: state.settings.notifyGlobalReset,
       notifyBankedGrant: state.settings.notifyBankedGrant,
+      timeZone: state.settings.timeZone,
     },
     alertState: {
       latched48h: state.alertState.latched48h,
@@ -67,6 +69,9 @@ function toEmitPayload(state: ServiceStateResponse): JsonValue {
   };
   if (state.locale !== undefined) {
     payload.locale = state.locale;
+  }
+  if (state.hostTimeZone !== undefined) {
+    payload.hostTimeZone = state.hostTimeZone;
   }
   if (state.revision !== undefined) {
     payload.revision = state.revision;
@@ -86,6 +91,7 @@ export function createServiceRuntime({
   initialLocale,
 }: ServiceRuntimeOptions) {
   const generation = randomUUID();
+  const hostTimeZone = getHostTimeZone();
   let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
   let savedLocaleSeq = 0;
   let localeRefresh: Promise<void> | null = null;
@@ -98,6 +104,7 @@ export function createServiceRuntime({
     dataDir,
     notify: (request) => serviceHost.notify(request),
     now,
+    getLocale: () => cachedLocale,
   });
 
   let controller!: ReturnType<typeof createForecastController>;
@@ -168,6 +175,7 @@ export function createServiceRuntime({
       settings: alertStore.getSettings(),
       alertState: alertStore.getStateSummary(),
       locale,
+      hostTimeZone,
       revision: stateRevision,
       generation,
     };
@@ -194,6 +202,11 @@ export function createServiceRuntime({
     fetch,
     now,
     fetchTimeoutMs,
+    getFormatOptions: () => ({
+      timeZone: alertStore.getSettings().timeZone,
+      locale: cachedLocale,
+      hostTimeZone,
+    }),
     onFreshForecast: async (observation, atMs) => {
       void syncConfigHealth();
       if (!alertStore.isStorageHealthy()) return;
@@ -212,8 +225,13 @@ export function createServiceRuntime({
   void syncConfigHealth();
   void refreshSavedLocale();
 
-  const readUsage = async (): Promise<QuotaProviderUsageData> => {
-    const result = await controller.readUsage();
+  const readUsage = async (context?: ServiceRequestContext): Promise<QuotaProviderUsageData> => {
+    const requestLocale = pickLocale(context?.locale);
+    const result = await controller.readUsage({
+      timeZone: alertStore.getSettings().timeZone,
+      locale: requestLocale,
+      hostTimeZone,
+    });
     void syncConfigHealth();
     return result;
   };
@@ -254,7 +272,7 @@ export function createServiceRuntime({
   };
 
   const saveSettings = async (
-    settings: AlertSettings,
+    settings: AlertSettingsUpdate,
     context?: ServiceRequestContext,
   ): Promise<ServiceStateResponse> => {
     const locale = pickLocale(context?.locale);

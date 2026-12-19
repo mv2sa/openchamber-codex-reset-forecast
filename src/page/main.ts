@@ -19,7 +19,6 @@ import {
   parseTestNotifyResponse,
   type AlertSettings,
 } from '../alerts-contract';
-import { formatUtc } from '../forecast';
 import {
   DEFAULT_LOCALE,
   formatPercent,
@@ -27,6 +26,13 @@ import {
   formatRelativeTime,
   normalizeLocale,
 } from '../locale';
+import {
+  AUTO_TIME_ZONE,
+  COMMON_TIME_ZONES,
+  formatTimestamp,
+  normalizeTimeZoneSyntax,
+  resolveTimeZoneInfo,
+} from '../timezone';
 import {
   applyFetchedState,
   applySavedState,
@@ -36,12 +42,15 @@ import {
   isPageStateDirty,
   parseThresholdText,
   reconcilePendingRemote,
+  resolveDraftTimeZone,
+  timeZoneModeFor,
   type PageState,
 } from './state';
 
 const SOURCE_URL = 'https://codex-reset.com/';
 const THRESHOLD_PRESETS = [60, 70, 80, 90] as const;
-const DIRTY_REASON = 'Unsaved notification settings.';
+const CUSTOM_TIME_ZONE_OPTION = '__custom__';
+const DIRTY_REASON = 'Unsaved forecast settings.';
 const MAX_STALE_MS = 15 * 60_000;
 const MAX_CACHE_MS = 24 * 60 * 60_000;
 const CLOCK_TICK_MS = 30_000;
@@ -82,6 +91,10 @@ function mountApp() {
   const notify24hSlot = document.querySelector<HTMLElement>('#notify-24h-slot')!;
   const notifyGlobalSlot = document.querySelector<HTMLElement>('#notify-global-slot')!;
   const notifyBankedSlot = document.querySelector<HTMLElement>('#notify-banked-slot')!;
+  const timeZoneSelect = document.querySelector<HTMLSelectElement>('#timezone-select')!;
+  const timeZoneCustom = document.querySelector<HTMLInputElement>('#timezone-custom')!;
+  const timeZonePreview = document.querySelector<HTMLElement>('#timezone-preview')!;
+  const timeZoneError = document.querySelector<HTMLElement>('#timezone-error')!;
   const saveSlot = document.querySelector<HTMLElement>('#save-slot')!;
   const resetSlot = document.querySelector<HTMLElement>('#reset-slot')!;
   const testNotifySlot = document.querySelector<HTMLElement>('#test-notify-slot')!;
@@ -121,6 +134,39 @@ function mountApp() {
   let mutedBanner: BannerHandle | null = null;
 
   const isDirty = (): boolean => isPageStateDirty(pageState);
+
+  function activeHostTimeZone(): string {
+    // When a legacy service omits hostTimeZone, default to UTC so remote browsers match server Usage/alerts.
+    return pageState.serviceState?.hostTimeZone ?? 'UTC';
+  }
+
+  function effectiveDisplayTimeZone(): string {
+    return resolveDraftTimeZone(pageState) ?? pageState.savedSettings.timeZone;
+  }
+
+  function formatDisplayTime(ms: number): string {
+    return formatTimestamp(ms, {
+      timeZone: effectiveDisplayTimeZone(),
+      locale: currentLocale,
+      hostTimeZone: activeHostTimeZone(),
+    });
+  }
+
+  let renderedHostTimeZoneLabel: string | undefined;
+
+  function syncTimeZoneOptions() {
+    const reportedHostTz = pageState.serviceState?.hostTimeZone;
+    const autoLabel = reportedHostTz ? `Host local (${reportedHostTz})` : 'Host local time';
+    if (renderedHostTimeZoneLabel === autoLabel && timeZoneSelect.options.length > 0) return;
+    renderedHostTimeZoneLabel = autoLabel;
+    const options = [
+      new Option(autoLabel, AUTO_TIME_ZONE),
+      ...COMMON_TIME_ZONES.map((preset) => new Option(preset.label, preset.value)),
+      new Option('Custom IANA time zone…', CUSTOM_TIME_ZONE_OPTION),
+    ];
+    timeZoneSelect.replaceChildren(...options);
+  }
+  syncTimeZoneOptions();
 
   function setLocale(nextLocale: string | undefined, fromHost: boolean): boolean {
     if (!nextLocale) return false;
@@ -249,8 +295,10 @@ function mountApp() {
         ...pageState,
         draft: { ...pageState.savedSettings },
         thresholdText: String(pageState.savedSettings.threshold),
+        timeZoneMode: timeZoneModeFor(pageState.savedSettings.timeZone),
+        timeZoneText: pageState.savedSettings.timeZone,
       };
-      renderSettings();
+      render();
     },
   });
 
@@ -282,12 +330,51 @@ function mountApp() {
     };
     renderSettings();
   };
+  const onTimeZoneSelectChange = () => {
+    const selected = timeZoneSelect.value;
+    if (selected === CUSTOM_TIME_ZONE_OPTION) {
+      const initialText = pageState.timeZoneMode === 'custom'
+        ? pageState.timeZoneText
+        : (pageState.draft.timeZone === AUTO_TIME_ZONE ? (pageState.serviceState?.hostTimeZone ?? '') : pageState.draft.timeZone);
+      const parsed = normalizeTimeZoneSyntax(initialText);
+      pageState = {
+        ...pageState,
+        timeZoneMode: 'custom',
+        timeZoneText: initialText,
+        draft: parsed !== null ? { ...pageState.draft, timeZone: parsed } : pageState.draft,
+      };
+    } else {
+      const parsed = normalizeTimeZoneSyntax(selected);
+      if (parsed !== null) {
+        pageState = {
+          ...pageState,
+          timeZoneMode: 'preset',
+          timeZoneText: parsed,
+          draft: { ...pageState.draft, timeZone: parsed },
+        };
+      }
+    }
+    render();
+  };
+  const onTimeZoneCustomInput = () => {
+    const text = timeZoneCustom.value;
+    const parsed = normalizeTimeZoneSyntax(text);
+    pageState = {
+      ...pageState,
+      timeZoneMode: 'custom',
+      timeZoneText: text,
+      draft: parsed !== null ? { ...pageState.draft, timeZone: parsed } : pageState.draft,
+    };
+    render();
+  };
   const onSourceClick = () => {
     void host.openUrl(SOURCE_URL).catch(() => undefined);
   };
 
   thresholdSlider.addEventListener('input', onSliderInput);
   thresholdInput.addEventListener('input', onNumberInput);
+  timeZoneSelect.addEventListener('change', onTimeZoneSelectChange);
+  timeZoneCustom.addEventListener('input', onTimeZoneCustomInput);
   sourceLink.addEventListener('click', onSourceClick);
 
   async function fetchState(refresh: boolean): Promise<void> {
@@ -325,8 +412,13 @@ function mountApp() {
   async function saveSettings(): Promise<void> {
     if (!pageState.settingsLoaded) return;
     const parsedThreshold = parseThresholdText(pageState.thresholdText);
-    if (saving || parsedThreshold === null || !isDirty()) return;
-    const payload: AlertSettings = { ...pageState.draft, threshold: parsedThreshold };
+    const parsedTimeZone = resolveDraftTimeZone(pageState);
+    if (saving || parsedThreshold === null || parsedTimeZone === null || !isDirty()) return;
+    const payload: AlertSettings = {
+      ...pageState.draft,
+      threshold: parsedThreshold,
+      timeZone: parsedTimeZone,
+    };
     saving = true;
     renderSettings();
     let toastRequest: { kind: 'success' | 'error'; message: string } | null = null;
@@ -349,7 +441,7 @@ function mountApp() {
         setLocale(pageState.serviceState?.locale, false);
         toastRequest = {
           kind: 'success',
-          message: `Saved notification settings (threshold: ${formatPercent(parsed.settings.threshold, currentLocale)}).`,
+          message: `Saved settings (threshold: ${formatPercent(parsed.settings.threshold, currentLocale)}, time zone: ${parsed.settings.timeZone === AUTO_TIME_ZONE ? (parsed.hostTimeZone ?? 'host local') : parsed.settings.timeZone}).`,
         };
       }
     } catch (error) {
@@ -438,10 +530,10 @@ function mountApp() {
       asOfText.textContent = 'No current forecast';
     } else if (view.stale) {
       statusBadge.update({ label: `Stale (${formatRelativeAge(view.ageMs ?? 0, currentLocale)})`, tone: 'warning' });
-      asOfText.textContent = `As of ${formatUtc(view.snapshot.updatedAtMs)}`;
+      asOfText.textContent = `As of ${formatDisplayTime(view.snapshot.updatedAtMs)}`;
     } else {
       statusBadge.update({ label: 'Live', tone: 'success' });
-      asOfText.textContent = `As of ${formatUtc(view.snapshot.updatedAtMs)}`;
+      asOfText.textContent = `As of ${formatDisplayTime(view.snapshot.updatedAtMs)}`;
     }
     refreshBtn.update({
       label: loading ? 'Refreshing…' : 'Refresh',
@@ -482,7 +574,7 @@ function mountApp() {
       const body = overdue
         ? 'The expected window has passed; awaiting confirmation from the tracker.'
         : announcement.deadlineMs !== null
-          ? `Expected by ${formatUtc(announcement.deadlineMs)}.`
+          ? `Expected by ${formatDisplayTime(announcement.deadlineMs)}.`
           : 'Active commitment reported by the tracker.';
       announcementBanner = setBanner(announcementSlot, announcementBanner, {
         tone: overdue ? 'warning' : 'info',
@@ -528,7 +620,7 @@ function mountApp() {
       const nowMs = liveForecastView()?.nowMs ?? Date.now();
       testFeedback.hidden = false;
       testFeedback.dataset.tone = '';
-      testFeedback.textContent = `Last alert delivered: ${formatRelativeTime(lastMs, nowMs, currentLocale)} (${formatUtc(lastMs)})`;
+      testFeedback.textContent = `Last alert delivered: ${formatRelativeTime(lastMs, nowMs, currentLocale)} (${formatDisplayTime(lastMs)})`;
     } else {
       testFeedback.hidden = true;
       testFeedback.textContent = '';
@@ -537,7 +629,10 @@ function mountApp() {
 
   function renderSettings() {
     const parsedThreshold = parseThresholdText(pageState.thresholdText);
-    const valid = parsedThreshold !== null;
+    const parsedTimeZone = resolveDraftTimeZone(pageState);
+    const thresholdValid = parsedThreshold !== null;
+    const timeZoneValid = parsedTimeZone !== null;
+    const valid = thresholdValid && timeZoneValid;
     const dirty = isDirty();
     const formUnavailable = !pageState.settingsLoaded || saving;
     const controlsDisabled = formUnavailable || !pageState.draft.enabled;
@@ -561,7 +656,7 @@ function mountApp() {
     enabledSwitch.update({ checked: pageState.draft.enabled, disabled: formUnavailable });
     thresholdSlider.disabled = controlsDisabled;
     thresholdInput.disabled = controlsDisabled;
-    if (valid && thresholdSlider.value !== String(parsedThreshold)) {
+    if (thresholdValid && thresholdSlider.value !== String(parsedThreshold)) {
       thresholdSlider.value = String(parsedThreshold);
     }
     if (thresholdInput.value !== pageState.thresholdText) {
@@ -571,18 +666,50 @@ function mountApp() {
     for (const preset of presetButtons) {
       preset.handle.update({
         label: formatPercent(preset.value, currentLocale),
-        variant: valid && parsedThreshold === preset.value ? 'default' : 'outline',
+        variant: thresholdValid && parsedThreshold === preset.value ? 'default' : 'outline',
         disabled: controlsDisabled,
       });
     }
 
-    thresholdError.hidden = valid;
-    thresholdError.textContent = valid ? '' : `Enter a whole number from ${MIN_THRESHOLD} to ${MAX_THRESHOLD}.`;
+    thresholdError.hidden = thresholdValid;
+    thresholdError.textContent = thresholdValid ? '' : `Enter a whole number from ${MIN_THRESHOLD} to ${MAX_THRESHOLD}.`;
 
     notify48hSwitch.update({ checked: pageState.draft.notify48h, disabled: controlsDisabled });
     notify24hSwitch.update({ checked: pageState.draft.notify24h, disabled: controlsDisabled });
     notifyGlobalSwitch.update({ checked: pageState.draft.notifyGlobalReset, disabled: controlsDisabled });
     notifyBankedSwitch.update({ checked: pageState.draft.notifyBankedGrant, disabled: controlsDisabled });
+
+    syncTimeZoneOptions();
+    timeZoneSelect.disabled = formUnavailable;
+    timeZoneCustom.disabled = formUnavailable;
+    const selectValue = pageState.timeZoneMode === 'custom' ? CUSTOM_TIME_ZONE_OPTION : pageState.draft.timeZone;
+    if (timeZoneSelect.value !== selectValue) {
+      timeZoneSelect.value = selectValue;
+    }
+    timeZoneCustom.hidden = pageState.timeZoneMode !== 'custom';
+    if (pageState.timeZoneMode === 'custom' && timeZoneCustom.value !== pageState.timeZoneText) {
+      timeZoneCustom.value = pageState.timeZoneText;
+    }
+    if (timeZoneValid) {
+      const sampleMs = liveForecastView()?.snapshot?.updatedAtMs ?? Date.now();
+      const tzInfo = resolveTimeZoneInfo(parsedTimeZone, activeHostTimeZone());
+      const formattedPreview = formatTimestamp(sampleMs, {
+        timeZone: parsedTimeZone,
+        locale: currentLocale,
+        hostTimeZone: activeHostTimeZone(),
+      });
+      timeZonePreview.hidden = false;
+      timeZonePreview.textContent = tzInfo.fellBackToUtc
+        ? `Preview (UTC fallback: this browser does not recognize ${tzInfo.requested}): ${formattedPreview}`
+        : `Preview: ${formattedPreview}`;
+      timeZoneError.hidden = true;
+      timeZoneError.textContent = '';
+    } else {
+      timeZonePreview.hidden = true;
+      timeZonePreview.textContent = '';
+      timeZoneError.hidden = false;
+      timeZoneError.textContent = 'Enter a valid IANA time zone such as America/Los_Angeles or UTC.';
+    }
 
     saveBtn.update({
       label: saving ? 'Saving…' : 'Save settings',
@@ -667,6 +794,8 @@ function mountApp() {
     document.removeEventListener('visibilitychange', onVisibilityChange);
     thresholdSlider.removeEventListener('input', onSliderInput);
     thresholdInput.removeEventListener('input', onNumberInput);
+    timeZoneSelect.removeEventListener('change', onTimeZoneSelectChange);
+    timeZoneCustom.removeEventListener('input', onTimeZoneCustomInput);
     sourceLink.removeEventListener('click', onSourceClick);
     unready();
     unLocale();

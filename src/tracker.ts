@@ -12,15 +12,15 @@ import {
   type ServiceScheduleRequest,
 } from '@openchamber/sdk';
 import {
-  parseAlertSettings,
-  type AlertSettings,
+  parseSettingsUpdate,
+  type AlertSettingsUpdate,
   type ServiceStateResponse,
   type TestNotifyResponse,
 } from './alerts-contract';
 
 const API = 'https://codex-reset.com/api/forecast';
 const PROVIDER = 'ext-codex-reset-forecast';
-const USER_AGENT = 'openchamber-codex-reset-forecast/0.3.1 (+https://github.com/mv2sa)';
+const USER_AGENT = 'openchamber-codex-reset-forecast/0.3.2 (+https://github.com/mv2sa)';
 const SCHEDULE_ID = 'forecast-check';
 const MAX_BODY = 16_384;
 const MAX_RESPONSE = 1_000_000;
@@ -42,11 +42,11 @@ type Dependencies = {
 type ExtraServiceHandlers = {
   runSchedule?: (request: ServiceScheduleRequest, context?: ServiceRequestContext) => Promise<{ ok: true; skipped?: string }>;
   readState?: (context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
-  saveSettings?: (settings: AlertSettings, context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
+  saveSettings?: (settings: AlertSettingsUpdate, context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
   refreshState?: (context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
   testNotify?: (context?: ServiceRequestContext) => Promise<TestNotifyResponse>;
 };
-type ServiceDependencies = (Dependencies | { readUsage: () => Promise<QuotaProviderUsageData> }) & ExtraServiceHandlers;
+type ServiceDependencies = (Dependencies | { readUsage: (context?: ServiceRequestContext) => Promise<QuotaProviderUsageData> }) & ExtraServiceHandlers;
 
 const failure = (error: string): QuotaProviderUsageData => ({ configured: true, ok: false, usage: null, error });
 
@@ -248,7 +248,7 @@ export function createService(token: string, dependencies: ServiceDependencies):
         if (!parsed || parsed.provider !== PROVIDER || Object.keys(parsed.input.credentials).length !== 0) {
           send(res, 400, { error: 'invalid request' }); return;
         }
-        void usage().then((data) => send(res, 200, { ok: true, data }))
+        void usage(context).then((data) => send(res, 200, { ok: true, data }))
           .catch(() => send(res, 200, { ok: true, data: failure('Forecast unavailable') }));
       });
       return;
@@ -280,9 +280,9 @@ export function createService(token: string, dependencies: ServiceDependencies):
         let json: unknown;
         try { json = JSON.parse(raw); }
         catch { send(res, 400, { error: 'Invalid JSON payload.' }); return; }
-        const parsed = parseAlertSettings(json);
+        const parsed = parseSettingsUpdate(json);
         if (!parsed) {
-          send(res, 400, { error: 'Invalid alert settings. Threshold must be an integer between 1 and 100.' });
+          send(res, 400, { error: 'Invalid settings. Threshold must be 1 to 100 and timeZone must be auto, UTC, or a valid IANA time zone.' });
           return;
         }
         void saveSettings(parsed, context)

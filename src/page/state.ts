@@ -8,8 +8,23 @@ import {
   type ServiceStateResponse,
   type TestNotifyResponse,
 } from '../alerts-contract';
+import {
+  AUTO_TIME_ZONE,
+  COMMON_TIME_ZONES,
+  normalizeTimeZoneSyntax,
+} from '../timezone';
 
 const MAX_RETIRED_GENERATIONS = 16;
+const PRESET_TIME_ZONES: ReadonlySet<string> = new Set([
+  AUTO_TIME_ZONE,
+  ...COMMON_TIME_ZONES.map((preset) => preset.value),
+]);
+
+export type TimeZoneInputMode = 'preset' | 'custom';
+
+export function timeZoneModeFor(timeZone: string): TimeZoneInputMode {
+  return PRESET_TIME_ZONES.has(timeZone) ? 'preset' : 'custom';
+}
 
 export type PendingRemoteState = {
   state: ServiceStateResponse;
@@ -27,6 +42,8 @@ export type PageState = {
   savedSettings: AlertSettings;
   draft: AlertSettings;
   thresholdText: string;
+  timeZoneMode: TimeZoneInputMode;
+  timeZoneText: string;
   loadError: string | null;
   pendingRemote: PendingRemoteState | null;
 };
@@ -43,6 +60,8 @@ export function createInitialPageState(): PageState {
     savedSettings: { ...DEFAULT_ALERT_SETTINGS },
     draft: { ...DEFAULT_ALERT_SETTINGS },
     thresholdText: String(DEFAULT_ALERT_SETTINGS.threshold),
+    timeZoneMode: timeZoneModeFor(DEFAULT_ALERT_SETTINGS.timeZone),
+    timeZoneText: DEFAULT_ALERT_SETTINGS.timeZone,
     loadError: null,
     pendingRemote: null,
   };
@@ -55,11 +74,22 @@ export function parseThresholdText(raw: string): number | null {
   return isValidThreshold(value) ? value : null;
 }
 
+export function resolveDraftTimeZone(state: PageState): string | null {
+  if (state.timeZoneMode === 'custom') {
+    // Validate IANA syntax client-side and let the host service validate ICU support on PUT /settings,
+    // so remote browsers with older tzdata can select zones supported by the host.
+    return normalizeTimeZoneSyntax(state.timeZoneText);
+  }
+  return normalizeTimeZoneSyntax(state.draft.timeZone);
+}
+
 export function isPageStateDirty(state: PageState): boolean {
   if (!state.settingsLoaded) return false;
   const parsedThreshold = parseThresholdText(state.thresholdText);
   if (parsedThreshold === null || parsedThreshold !== state.savedSettings.threshold) return true;
-  return !sameAlertSettings({ ...state.draft, threshold: parsedThreshold }, state.savedSettings);
+  const parsedTimeZone = resolveDraftTimeZone(state);
+  if (parsedTimeZone === null || parsedTimeZone !== state.savedSettings.timeZone) return true;
+  return !sameAlertSettings({ ...state.draft, threshold: parsedThreshold, timeZone: parsedTimeZone }, state.savedSettings);
 }
 
 type GenerationRelation = 'same' | 'new' | 'retired';
@@ -155,12 +185,21 @@ function mergeSettingsWithDraft(
   prevSaved: AlertSettings,
   prevDraft: AlertSettings,
   prevThresholdText: string,
+  prevTimeZoneMode: TimeZoneInputMode,
+  prevTimeZoneText: string,
   nextSaved: AlertSettings,
-): { draft: AlertSettings; thresholdText: string } {
+): { draft: AlertSettings; thresholdText: string; timeZoneMode: TimeZoneInputMode; timeZoneText: string } {
   const parsedThreshold = parseThresholdText(prevThresholdText);
   const thresholdEdited = parsedThreshold === null
     || parsedThreshold !== prevSaved.threshold
     || prevDraft.threshold !== prevSaved.threshold;
+
+  const parsedTimeZone = prevTimeZoneMode === 'custom'
+    ? normalizeTimeZoneSyntax(prevTimeZoneText)
+    : normalizeTimeZoneSyntax(prevDraft.timeZone);
+  const timeZoneEdited = parsedTimeZone === null
+    || parsedTimeZone !== prevSaved.timeZone
+    || prevDraft.timeZone !== prevSaved.timeZone;
 
   const draft: AlertSettings = {
     enabled: prevDraft.enabled !== prevSaved.enabled ? prevDraft.enabled : nextSaved.enabled,
@@ -173,9 +212,17 @@ function mergeSettingsWithDraft(
     notifyBankedGrant: prevDraft.notifyBankedGrant !== prevSaved.notifyBankedGrant
       ? prevDraft.notifyBankedGrant
       : nextSaved.notifyBankedGrant,
+    timeZone: timeZoneEdited ? prevDraft.timeZone : nextSaved.timeZone,
   };
   const thresholdText = thresholdEdited ? prevThresholdText : String(nextSaved.threshold);
-  return { draft, thresholdText };
+  const keepCustomForSameSaved = !timeZoneEdited
+    && prevTimeZoneMode === 'custom'
+    && nextSaved.timeZone === prevSaved.timeZone;
+  const timeZoneMode = timeZoneEdited || keepCustomForSameSaved
+    ? prevTimeZoneMode
+    : timeZoneModeFor(nextSaved.timeZone);
+  const timeZoneText = timeZoneEdited || keepCustomForSameSaved ? prevTimeZoneText : nextSaved.timeZone;
+  return { draft, thresholdText, timeZoneMode, timeZoneText };
 }
 
 function preserveNewerAlertState(
@@ -221,6 +268,7 @@ function bufferDuringSave(
       forecast: resolved.forecast,
       alertState: resolved.alertState,
       ...(resolved.locale ? { locale: resolved.locale } : {}),
+      ...(resolved.hostTimeZone ? { hostTimeZone: resolved.hostTimeZone } : {}),
     }
     : resolved;
   return {
@@ -240,8 +288,20 @@ function applyIncomingUnlocked(
 ): PageState {
   const gen = adoptGeneration(state.currentGeneration, state.retiredGenerations, incoming.generation);
   const merged = state.settingsLoaded
-    ? mergeSettingsWithDraft(state.savedSettings, state.draft, state.thresholdText, incoming.settings)
-    : { draft: { ...incoming.settings }, thresholdText: String(incoming.settings.threshold) };
+    ? mergeSettingsWithDraft(
+      state.savedSettings,
+      state.draft,
+      state.thresholdText,
+      state.timeZoneMode,
+      state.timeZoneText,
+      incoming.settings,
+    )
+    : {
+      draft: { ...incoming.settings },
+      thresholdText: String(incoming.settings.threshold),
+      timeZoneMode: timeZoneModeFor(incoming.settings.timeZone),
+      timeZoneText: incoming.settings.timeZone,
+    };
 
   const { serviceState: resolved, nextAlertRevision } = preserveNewerAlertState(
     state.serviceState,
@@ -266,6 +326,8 @@ function applyIncomingUnlocked(
     settingsLoaded: true,
     draft: merged.draft,
     thresholdText: merged.thresholdText,
+    timeZoneMode: merged.timeZoneMode,
+    timeZoneText: merged.timeZoneText,
     loadError: null,
     pendingRemote: null,
   };
@@ -328,6 +390,8 @@ export function applySavedState(
     settingsLoaded: true,
     draft: { ...incoming.settings },
     thresholdText: String(incoming.settings.threshold),
+    timeZoneMode: timeZoneModeFor(incoming.settings.timeZone),
+    timeZoneText: incoming.settings.timeZone,
     loadError: null,
     pendingRemote: null,
   };

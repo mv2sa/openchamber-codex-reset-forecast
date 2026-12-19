@@ -1,4 +1,5 @@
 import type { QuotaProviderUsageData } from '@openchamber/sdk';
+import { formatTimestamp, formatUtcTime } from './timezone';
 
 const SOURCE_HOST = 'codex-reset.com';
 const MAX_STALE_MS = 15 * 60_000;
@@ -7,7 +8,6 @@ const MAX_CACHE_MS = 24 * 60 * 60_000;
 const MAX_EPOCH_MS = 8_640_000_000_000_000;
 const MAX_ID_LENGTH = 128;
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 const COMMITMENT_TYPES: ReadonlySet<string> = new Set(['dated_commitment', 'commitment']);
 
@@ -72,10 +72,7 @@ const parseIsoMs = (v: unknown): number | null => {
   return day.getUTCFullYear() === Number(m[1]) && day.getUTCMonth() + 1 === Number(m[2]) && day.getUTCDate() === Number(m[3]) ? ms : null;
 };
 
-export const formatUtc = (ms: number): string => {
-  const d = new Date(ms);
-  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} UTC`;
-};
+export const formatUtc = formatUtcTime;
 
 export const formatAge = (ageMs: number): string => {
   const mins = Math.floor(Math.max(0, ageMs) / 60_000);
@@ -270,11 +267,18 @@ export function forecastSnapshot(payload: unknown, nowMs: number): ForecastSnaps
   return parsed.ok ? parsed.observation.snapshot : null;
 }
 
+export type RenderFormatOptions = {
+  timeZone?: string;
+  locale?: string;
+  hostTimeZone?: string;
+};
+
 export function renderSnapshot(
   snapshot: ForecastSnapshot | null,
   nowMs: number,
   stale: boolean,
   reason?: SnapshotReason,
+  formatOptions?: RenderFormatOptions,
 ): QuotaProviderUsageData {
   if (typeof nowMs !== 'number' || !Number.isFinite(nowMs) || nowMs < 0 || nowMs > MAX_EPOCH_MS) {
     return unavailable(reason);
@@ -288,6 +292,11 @@ export function renderSnapshot(
   const windows: WindowMap = {};
   if (isStale) windows.Stale = row(formatAge(ageMs));
 
+  const formatTime = (ms: number): string =>
+    formatOptions?.timeZone
+      ? formatTimestamp(ms, formatOptions)
+      : formatUtc(ms);
+
   const { announcement, p24, p48, updatedAtMs } = snapshot;
   if (!announcement || !announcement.replacesOdds) {
     windows[isStale ? '24h forecast' : 'Next 24h'] = row(`${p24}% chance`);
@@ -299,10 +308,10 @@ export function renderSnapshot(
       windows[label] = row('Awaiting confirmation');
     } else {
       windows[label] = row('Announced');
-      if (announcement.deadlineMs !== null) windows['Expected by'] = row(formatUtc(announcement.deadlineMs));
+      if (announcement.deadlineMs !== null) windows['Expected by'] = row(formatTime(announcement.deadlineMs));
     }
   }
-  windows['As of'] = row(formatUtc(updatedAtMs));
+  windows['As of'] = row(formatTime(updatedAtMs));
   addReasonRow(windows, reason);
   windows['Source'] = row(SOURCE_HOST);
 
