@@ -310,6 +310,7 @@ var MAX_TIME_ZONE_LENGTH = 64;
 var DEFAULT_FORMAT_LOCALE = "en";
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var IANA_TIME_ZONE_RE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+var HOST_TIME_ZONE_RE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){0,2}$/;
 var COMMON_TIME_ZONES = Object.freeze([
   { value: "UTC", label: "UTC" },
   { value: "America/Los_Angeles", label: "Pacific Time (America/Los_Angeles)" },
@@ -335,6 +336,16 @@ function safeFormatLocale(locale) {
     return DEFAULT_FORMAT_LOCALE;
   }
 }
+function isRuntimeSupportedZone(zone) {
+  if (zone === "UTC")
+    return true;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
 function formatUtcTime(ms) {
   const d = new Date(ms);
   return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
@@ -348,20 +359,27 @@ function isWellFormedIanaTimeZone(value) {
     return false;
   return value === "UTC" || IANA_TIME_ZONE_RE.test(value);
 }
+function isWellFormedHostTimeZone(value) {
+  if (typeof value !== "string")
+    return false;
+  if (value.length === 0 || value.length > MAX_TIME_ZONE_LENGTH)
+    return false;
+  if (value !== value.trim())
+    return false;
+  return HOST_TIME_ZONE_RE.test(value);
+}
 function isWellFormedTimeZone(value) {
   return value === AUTO_TIME_ZONE || isWellFormedIanaTimeZone(value);
 }
 function isValidIanaTimeZone(value) {
   if (!isWellFormedIanaTimeZone(value))
     return false;
-  if (value === "UTC")
-    return true;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value });
-    return true;
-  } catch {
+  return isRuntimeSupportedZone(value);
+}
+function isValidHostTimeZone(value) {
+  if (!isWellFormedHostTimeZone(value))
     return false;
-  }
+  return isRuntimeSupportedZone(value);
 }
 function isValidTimeZone(value) {
   if (value === AUTO_TIME_ZONE)
@@ -371,7 +389,7 @@ function isValidTimeZone(value) {
 function getHostTimeZone() {
   try {
     const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (isValidIanaTimeZone(resolved))
+    if (isValidHostTimeZone(resolved))
       return resolved;
   } catch {}
   return "UTC";
@@ -379,7 +397,7 @@ function getHostTimeZone() {
 function resolveTimeZoneInfo(setting, hostTimeZone) {
   if (!setting || setting === AUTO_TIME_ZONE) {
     if (hostTimeZone !== undefined) {
-      if (isValidIanaTimeZone(hostTimeZone)) {
+      if (isValidHostTimeZone(hostTimeZone)) {
         return { timeZone: hostTimeZone, fellBackToUtc: false, requested: hostTimeZone };
       }
       return { timeZone: "UTC", fellBackToUtc: true, requested: hostTimeZone };
@@ -770,8 +788,72 @@ function parseAlertSettingsWithMode(raw, mode) {
     timeZone
   };
 }
-function parseAlertSettings(raw) {
-  return parseAlertSettingsWithMode(raw, "strict");
+function parseCoreAlertSettings(raw) {
+  if (!isObj2(raw))
+    return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== REQUIRED_SETTINGS_KEYS.length)
+    return null;
+  for (const key of REQUIRED_SETTINGS_KEYS) {
+    if (!Object.hasOwn(raw, key))
+      return null;
+  }
+  if (typeof raw.enabled !== "boolean" || !isValidThreshold(raw.threshold) || typeof raw.notify48h !== "boolean" || typeof raw.notify24h !== "boolean" || typeof raw.notifyGlobalReset !== "boolean" || typeof raw.notifyBankedGrant !== "boolean") {
+    return null;
+  }
+  return {
+    enabled: raw.enabled,
+    threshold: raw.threshold,
+    notify48h: raw.notify48h,
+    notify24h: raw.notify24h,
+    notifyGlobalReset: raw.notifyGlobalReset,
+    notifyBankedGrant: raw.notifyBankedGrant
+  };
+}
+function parsePersistedDisplaySettings(raw) {
+  if (!isObj2(raw))
+    return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || !Object.hasOwn(raw, "timeZone"))
+    return null;
+  if (!isWellFormedTimeZone(raw.timeZone))
+    return null;
+  return { timeZone: isValidTimeZone(raw.timeZone) ? raw.timeZone : DEFAULT_TIME_ZONE };
+}
+function parseSettingsUpdate(raw) {
+  if (!isObj2(raw))
+    return null;
+  const keys = Object.keys(raw);
+  if (keys.some((key) => !ALLOWED_SETTINGS_KEYS.has(key)))
+    return null;
+  for (const key of REQUIRED_SETTINGS_KEYS) {
+    if (!Object.hasOwn(raw, key))
+      return null;
+  }
+  if (typeof raw.enabled !== "boolean" || !isValidThreshold(raw.threshold) || typeof raw.notify48h !== "boolean" || typeof raw.notify24h !== "boolean" || typeof raw.notifyGlobalReset !== "boolean" || typeof raw.notifyBankedGrant !== "boolean") {
+    return null;
+  }
+  if (Object.hasOwn(raw, "timeZone")) {
+    if (!isValidTimeZone(raw.timeZone))
+      return null;
+    return {
+      enabled: raw.enabled,
+      threshold: raw.threshold,
+      notify48h: raw.notify48h,
+      notify24h: raw.notify24h,
+      notifyGlobalReset: raw.notifyGlobalReset,
+      notifyBankedGrant: raw.notifyBankedGrant,
+      timeZone: raw.timeZone
+    };
+  }
+  return {
+    enabled: raw.enabled,
+    threshold: raw.threshold,
+    notify48h: raw.notify48h,
+    notify24h: raw.notify24h,
+    notifyGlobalReset: raw.notifyGlobalReset,
+    notifyBankedGrant: raw.notifyBankedGrant
+  };
 }
 function parsePersistedAlertSettings(raw) {
   return parseAlertSettingsWithMode(raw, "persisted");
@@ -1030,14 +1112,61 @@ function createAlertStore({
     throw new Error("Service storage unavailable");
   }
   const settingsFile = join(dataDir, "alert-settings.json");
+  const displayFile = join(dataDir, "display-settings.json");
   const stateFile = join(dataDir, "alert-state.json");
-  const initialSettings = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+  const coreFallback = {
+    enabled: DEFAULT_ALERT_SETTINGS.enabled,
+    threshold: DEFAULT_ALERT_SETTINGS.threshold,
+    notify48h: DEFAULT_ALERT_SETTINGS.notify48h,
+    notify24h: DEFAULT_ALERT_SETTINGS.notify24h,
+    notifyGlobalReset: DEFAULT_ALERT_SETTINGS.notifyGlobalReset,
+    notifyBankedGrant: DEFAULT_ALERT_SETTINGS.notifyBankedGrant
+  };
+  const displayFallback = { timeZone: DEFAULT_TIME_ZONE };
+  const toCoreSettings = (value) => ({
+    enabled: value.enabled,
+    threshold: value.threshold,
+    notify48h: value.notify48h,
+    notify24h: value.notify24h,
+    notifyGlobalReset: value.notifyGlobalReset,
+    notifyBankedGrant: value.notifyBankedGrant
+  });
+  const readCombinedSettings = () => {
+    const coreRead = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+    const displayRead = readJsonFile(displayFile, parsePersistedDisplaySettings, { ...displayFallback });
+    const hasDisplayFile = (() => {
+      try {
+        statSync(displayFile);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const timeZone = hasDisplayFile && displayRead.ok ? displayRead.value.timeZone : coreRead.value.timeZone;
+    return {
+      settingsOk: coreRead.ok,
+      displayOk: displayRead.ok,
+      value: {
+        ...coreFallback,
+        enabled: coreRead.value.enabled,
+        threshold: coreRead.value.threshold,
+        notify48h: coreRead.value.notify48h,
+        notify24h: coreRead.value.notify24h,
+        notifyGlobalReset: coreRead.value.notifyGlobalReset,
+        notifyBankedGrant: coreRead.value.notifyBankedGrant,
+        timeZone
+      }
+    };
+  };
+  const initialCombined = readCombinedSettings();
   const initialState = readJsonFile(stateFile, parseAlertState, { ...EMPTY_ALERT_STATE });
-  let settings = initialSettings.value;
+  let settings = initialCombined.value;
   let state = initialState.value;
-  let settingsUnreadable = !initialSettings.ok;
+  let settingsUnreadable = !initialCombined.settingsOk;
+  let displayUnreadable = !initialCombined.displayOk;
   let stateUnreadable = !initialState.ok;
   let settingsWriteFailed = false;
+  let displayWriteFailed = false;
   let stateDirty = false;
   let settingsRevision = 0;
   let queue = Promise.resolve();
@@ -1061,8 +1190,18 @@ function createAlertStore({
     if (settingsUnreadable) {
       const retry = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
       if (retry.ok) {
-        settings = retry.value;
+        settings = {
+          ...toCoreSettings(retry.value),
+          timeZone: displayUnreadable ? retry.value.timeZone : settings.timeZone
+        };
         settingsUnreadable = false;
+      }
+    }
+    if (displayUnreadable) {
+      const retry = readJsonFile(displayFile, parsePersistedDisplaySettings, { ...displayFallback });
+      if (retry.ok) {
+        settings = { ...settings, timeZone: retry.value.timeZone };
+        displayUnreadable = false;
       }
     }
     if (stateUnreadable) {
@@ -1072,12 +1211,20 @@ function createAlertStore({
         stateUnreadable = false;
       }
     }
-    if (settingsUnreadable || stateUnreadable)
+    if (settingsUnreadable || displayUnreadable || stateUnreadable)
       return false;
     if (settingsWriteFailed) {
       try {
-        writeJsonFileAtomic(settingsFile, settings);
+        writeJsonFileAtomic(settingsFile, toCoreSettings(settings));
         settingsWriteFailed = false;
+      } catch {
+        return false;
+      }
+    }
+    if (displayWriteFailed) {
+      try {
+        writeJsonFileAtomic(displayFile, { timeZone: settings.timeZone });
+        displayWriteFailed = false;
       } catch {
         return false;
       }
@@ -1136,19 +1283,36 @@ function createAlertStore({
     return run;
   };
   const updateSettings = (next, currentSnapshot) => {
-    const validated = parseAlertSettings(next);
-    if (!validated)
+    const parsed = parseSettingsUpdate(next);
+    if (!parsed)
+      throw new Error("Invalid alert settings");
+    const validated = {
+      ...parsed,
+      timeZone: parsed.timeZone ?? settings.timeZone
+    };
+    const core = parseCoreAlertSettings(toCoreSettings(validated));
+    if (!core)
       throw new Error("Invalid alert settings");
     const thresholdChanged = validated.threshold !== settings.threshold;
+    if (parsed.timeZone !== undefined || validated.timeZone !== DEFAULT_TIME_ZONE) {
+      try {
+        writeJsonFileAtomic(displayFile, { timeZone: validated.timeZone });
+      } catch (error) {
+        displayWriteFailed = true;
+        throw error;
+      }
+      displayWriteFailed = false;
+    }
     try {
-      writeJsonFileAtomic(settingsFile, validated);
+      writeJsonFileAtomic(settingsFile, core);
     } catch (error) {
       settingsWriteFailed = true;
       throw error;
     }
+    settingsWriteFailed = false;
     settings = validated;
     settingsUnreadable = false;
-    settingsWriteFailed = false;
+    displayUnreadable = false;
     settingsRevision += 1;
     if (thresholdChanged && !stateUnreadable) {
       const reconciled = reconcileStateForSettingsChange(state, validated, currentSnapshot);
@@ -1512,7 +1676,7 @@ function createService(token, dependencies) {
           send(res, 400, { error: "Invalid JSON payload." });
           return;
         }
-        const parsed = parseAlertSettings(json);
+        const parsed = parseSettingsUpdate(json);
         if (!parsed) {
           send(res, 400, { error: "Invalid settings. Threshold must be 1 to 100 and timeZone must be auto, UTC, or a valid IANA time zone." });
           return;

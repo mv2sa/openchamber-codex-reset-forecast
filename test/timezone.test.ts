@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GuestNotifyRequest, JsonValue } from '@openchamber/sdk';
@@ -8,8 +8,11 @@ import {
   DEFAULT_ALERT_SETTINGS,
   FORECAST_UPDATED_TOPIC,
   parseAlertSettings,
+  parseCoreAlertSettings,
   parsePersistedAlertSettings,
+  parsePersistedDisplaySettings,
   parseServiceStateResponse,
+  parseSettingsUpdate,
   parseWireAlertSettings,
   sameAlertSettings,
   type ServiceStateResponse,
@@ -27,16 +30,22 @@ import { createServiceRuntime, type ForecastServiceHost } from '../src/service-r
 import {
   AUTO_TIME_ZONE,
   formatTimestamp,
+  isValidHostTimeZone,
   isValidIanaTimeZone,
   isValidTimeZone,
   isWellFormedTimeZone,
   normalizeTimeZoneInput,
+  normalizeTimeZoneSyntax,
   resolveEffectiveTimeZone,
   resolveTimeZoneInfo,
 } from '../src/timezone';
 
-const DEADLINE_MS = Date.parse('2026-12-20T00:00:00.000Z');
-const UPDATED_MS = Date.parse('2026-12-19T18:53:00.000Z');
+// Unmistakably synthetic fixture timestamps and IDs.
+const DEADLINE_MS = Date.parse('2026-01-16T00:00:00.000Z');
+const UPDATED_MS = Date.parse('2026-01-15T18:53:00.000Z');
+const SYNTHETIC_SIGNAL_AT = '2026-01-15T06:00:00.000Z';
+const SYNTHETIC_LAST_RESET_AT = '2026-01-01T00:00:00.000Z';
+const SYNTHETIC_POST_ID = 'synthetic-reset-post-001';
 
 function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'codex-reset-tz-'));
@@ -46,7 +55,7 @@ function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
 }
 
 describe('configurable time zone validation and formatting', () => {
-  test('accepts auto, UTC, and canonical IANA time zones and rejects abbreviations, offsets, and malformed values', () => {
+  test('accepts auto, UTC, and canonical IANA zones for custom settings while allowing legacy host IDs for host detection', () => {
     expect(isValidTimeZone('auto')).toBe(true);
     expect(isValidTimeZone('UTC')).toBe(true);
     expect(isValidTimeZone('America/Los_Angeles')).toBe(true);
@@ -58,6 +67,16 @@ describe('configurable time zone validation and formatting', () => {
     expect(isValidIanaTimeZone('UTC')).toBe(true);
     expect(isValidIanaTimeZone('America/Los_Angeles')).toBe(true);
 
+    // Legacy single-token host zones (e.g. PST8PDT) work for host detection without weakening custom settings.
+    expect(isValidTimeZone('PST8PDT')).toBe(false);
+    expect(isValidHostTimeZone('PST8PDT')).toBe(true);
+    expect(resolveTimeZoneInfo('auto', 'PST8PDT')).toEqual({
+      timeZone: 'PST8PDT',
+      fellBackToUtc: false,
+      requested: 'PST8PDT',
+    });
+    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'auto', hostTimeZone: 'PST8PDT', locale: 'en-US' })).toBe('Jan 15, 4:00 PM PST');
+
     for (const invalid of ['', ' ', 'PST', 'EST', '+05:00', '-08:00', 'Mars/Phobos', ' America/Los_Angeles', 'America/Los_Angeles\n', 'A'.repeat(65), null, 42]) {
       expect(isValidTimeZone(invalid)).toBe(false);
     }
@@ -67,19 +86,21 @@ describe('configurable time zone validation and formatting', () => {
     expect(normalizeTimeZoneInput(' America/Los_Angeles ')).toBe('America/Los_Angeles');
     expect(normalizeTimeZoneInput('PST')).toBeNull();
     expect(normalizeTimeZoneInput('Mars/Phobos')).toBeNull();
+    expect(normalizeTimeZoneSyntax(' Mars/Phobos ')).toBe('Mars/Phobos');
+    expect(normalizeTimeZoneSyntax('PST')).toBeNull();
   });
 
   test('formats timestamps accurately in UTC, explicit IANA time zones, and auto host time zone', () => {
-    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'UTC', locale: 'en' })).toBe('Dec 20, 00:00 UTC');
-    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'America/Los_Angeles', locale: 'en-US' })).toBe('Dec 19, 4:00 PM PST');
-    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'America/New_York', locale: 'en-US' })).toBe('Dec 19, 7:00 PM EST');
-    expect(formatTimestamp(DEADLINE_MS, { timeZone: AUTO_TIME_ZONE, hostTimeZone: 'America/Los_Angeles', locale: 'en-US' })).toBe('Dec 19, 4:00 PM PST');
+    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'UTC', locale: 'en' })).toBe('Jan 16, 00:00 UTC');
+    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'America/Los_Angeles', locale: 'en-US' })).toBe('Jan 15, 4:00 PM PST');
+    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'America/New_York', locale: 'en-US' })).toBe('Jan 15, 7:00 PM EST');
+    expect(formatTimestamp(DEADLINE_MS, { timeZone: AUTO_TIME_ZONE, hostTimeZone: 'America/Los_Angeles', locale: 'en-US' })).toBe('Jan 15, 4:00 PM PST');
     expect(resolveEffectiveTimeZone('auto', 'America/Los_Angeles')).toBe('America/Los_Angeles');
     expect(resolveEffectiveTimeZone('America/New_York', 'America/Los_Angeles')).toBe('America/New_York');
     expect(resolveEffectiveTimeZone('invalid/zone', 'America/Los_Angeles')).toBe('UTC');
   });
 
-  test('parseAlertSettings stays backward-compatible with legacy 6-key alert-settings.json files', () => {
+  test('parseAlertSettings stays backward-compatible with legacy 6-key objects while parseSettingsUpdate keeps omitted timeZone undefined', () => {
     const legacy = {
       enabled: true,
       threshold: 75,
@@ -88,8 +109,13 @@ describe('configurable time zone validation and formatting', () => {
       notifyGlobalReset: true,
       notifyBankedGrant: false,
     };
-    const parsed = parseAlertSettings(legacy);
-    expect(parsed).toEqual({ ...legacy, timeZone: AUTO_TIME_ZONE });
+    expect(parseAlertSettings(legacy)).toEqual({ ...legacy, timeZone: AUTO_TIME_ZONE });
+    expect(parseSettingsUpdate(legacy)).toEqual(legacy);
+    expect(parseSettingsUpdate({ ...legacy, timeZone: 'America/Los_Angeles' })).toEqual({
+      ...legacy,
+      timeZone: 'America/Los_Angeles',
+    });
+    expect(parseSettingsUpdate({ ...legacy, timeZone: 'PST' })).toBeNull();
     expect(parseAlertSettings({ ...DEFAULT_ALERT_SETTINGS, timeZone: 'America/Los_Angeles' })?.timeZone).toBe('America/Los_Angeles');
     expect(parseAlertSettings({ ...DEFAULT_ALERT_SETTINGS, timeZone: 'PST' })).toBeNull();
     expect(parseAlertSettings({ ...DEFAULT_ALERT_SETTINGS, timeZone: 123 })).toBeNull();
@@ -108,19 +134,19 @@ describe('configurable time zone validation and formatting', () => {
       timeZone: 'America/Los_Angeles',
       locale: 'en-US',
     });
-    expect(pacificUsage.usage?.windows['Expected by']?.valueLabel).toBe('Dec 19, 4:00 PM PST');
-    expect(pacificUsage.usage?.windows['As of']?.valueLabel).toBe('Dec 19, 10:53 AM PST');
+    expect(pacificUsage.usage?.windows['Expected by']?.valueLabel).toBe('Jan 15, 4:00 PM PST');
+    expect(pacificUsage.usage?.windows['As of']?.valueLabel).toBe('Jan 15, 10:53 AM PST');
 
     const utcUsage = renderSnapshot(snapshot, UPDATED_MS + 1000, false, undefined, {
       timeZone: 'UTC',
       locale: 'en-US',
     });
-    expect(utcUsage.usage?.windows['Expected by']?.valueLabel).toBe('Dec 20, 00:00 UTC');
-    expect(utcUsage.usage?.windows['As of']?.valueLabel).toBe('Dec 19, 18:53 UTC');
+    expect(utcUsage.usage?.windows['Expected by']?.valueLabel).toBe('Jan 16, 00:00 UTC');
+    expect(utcUsage.usage?.windows['As of']?.valueLabel).toBe('Jan 15, 18:53 UTC');
 
     const obs: ForecastObservation = {
       snapshot,
-      lastResetAtMs: Date.parse('2026-12-12T04:00:02.000Z'),
+      lastResetAtMs: Date.parse(SYNTHETIC_LAST_RESET_AT),
       announcementKey: `global:${UPDATED_MS}:${DEADLINE_MS}`,
     };
     const pacificPlan = planNotifications(
@@ -132,27 +158,23 @@ describe('configurable time zone validation and formatting', () => {
     );
     expect(pacificPlan.notifications).toHaveLength(1);
     expect(pacificPlan.notifications[0].request.body).toBe(
-      'Expected by Dec 19, 4:00 PM PST · As of Dec 19, 10:53 AM PST · codex-reset.com',
+      'Expected by Jan 15, 4:00 PM PST · As of Jan 15, 10:53 AM PST · codex-reset.com',
     );
   });
 });
 
 describe('service runtime and page state time zone integration', () => {
-  test('persists configured timeZone, renders /quota Usage rows in it, emits it, and migrates legacy settings file', async () => {
+  test('keeps alert-settings.json 6-key rollback-compatible, persists display-settings.json, and preserves saved timeZone on legacy 6-key PUT', async () => {
     await withTempDir(async (dir) => {
-      // Seed a legacy v0.3.1 6-key alert-settings.json (no timeZone key).
-      writeFileSync(
-        join(dir, 'alert-settings.json'),
-        JSON.stringify({
-          enabled: true,
-          threshold: 80,
-          notify48h: true,
-          notify24h: true,
-          notifyGlobalReset: true,
-          notifyBankedGrant: true,
-        }),
-        { mode: 0o600 },
-      );
+      const legacy = {
+        enabled: true,
+        threshold: 80,
+        notify48h: true,
+        notify24h: true,
+        notifyGlobalReset: true,
+        notifyBankedGrant: true,
+      };
+      writeFileSync(join(dir, 'alert-settings.json'), JSON.stringify(legacy), { mode: 0o600 });
 
       const emitted: Array<{ topic: string; data: JsonValue | undefined }> = [];
       const sent: GuestNotifyRequest[] = [];
@@ -168,10 +190,10 @@ describe('service runtime and page state time zone integration', () => {
         mode: 'announced',
         updated_at: new Date(UPDATED_MS).toISOString(),
         probabilities: { rounded_24h: 10, rounded_48h: 19 },
-        last_reset_at: '2026-12-12T04:00:02.000Z',
+        last_reset_at: SYNTHETIC_LAST_RESET_AT,
         official_signal: {
-          tweet_id: '2134162240869916889',
-          at: '2026-12-19T05:41:43.000Z',
+          tweet_id: SYNTHETIC_POST_ID,
+          at: SYNTHETIC_SIGNAL_AT,
           kind: 'signal',
           signal_type: 'dated_commitment',
           delivery_destination: 'alerts',
@@ -196,22 +218,39 @@ describe('service runtime and page state time zone integration', () => {
       expect(saved.settings.timeZone).toBe('America/Los_Angeles');
       expect(saved.hostTimeZone).toBeTruthy();
 
+      // alert-settings.json stays strictly 6-key so rolling back to v0.3.1 never deletes opt-out settings.
+      const diskCore = JSON.parse(readFileSync(join(dir, 'alert-settings.json'), 'utf8')) as Record<string, unknown>;
+      expect(Object.keys(diskCore).sort()).toEqual([
+        'enabled', 'notify24h', 'notify48h', 'notifyBankedGrant', 'notifyGlobalReset', 'threshold',
+      ]);
+      expect(parseCoreAlertSettings(diskCore)).not.toBeNull();
+      const diskDisplay = JSON.parse(readFileSync(join(dir, 'display-settings.json'), 'utf8')) as Record<string, unknown>;
+      expect(diskDisplay).toEqual({ timeZone: 'America/Los_Angeles' });
+
+      // A legacy 6-key PUT /settings preserves the saved custom timeZone instead of resetting it to auto.
+      const afterLegacyPut = await runtime.handlers.saveSettings({
+        ...legacy,
+        threshold: 70,
+      }, { locale: 'en-US' });
+      expect(afterLegacyPut.settings.threshold).toBe(70);
+      expect(afterLegacyPut.settings.timeZone).toBe('America/Los_Angeles');
+
       const usage = await runtime.handlers.readUsage({ locale: 'en-US' });
-      expect(usage.usage?.windows['Expected by']?.valueLabel).toBe('Dec 19, 4:00 PM PST');
-      expect(usage.usage?.windows['As of']?.valueLabel).toBe('Dec 19, 10:53 AM PST');
+      expect(usage.usage?.windows['Expected by']?.valueLabel).toBe('Jan 15, 4:00 PM PST');
+      expect(usage.usage?.windows['As of']?.valueLabel).toBe('Jan 15, 10:53 AM PST');
 
       await runtime.flushAlerts();
       await runtime.flushEmits();
 
       expect(sent).toHaveLength(1);
-      expect(sent[0].body).toContain('Expected by Dec 19, 4:00 PM PST');
+      expect(sent[0].body).toContain('Expected by Jan 15, 4:00 PM PST');
       const lastEmit = emitted.at(-1);
       expect(lastEmit?.topic).toBe(FORECAST_UPDATED_TOPIC);
       expect((lastEmit?.data as { settings?: { timeZone?: string } })?.settings?.timeZone).toBe('America/Los_Angeles');
     });
   });
 
-  test('page state tracks dirty timeZone edits (preset & custom) and preserves them across live service pushes', () => {
+  test('page state tracks dirty timeZone edits, lets service validate custom syntax, and syncs untouched Custom mode across tabs', () => {
     const baseState: ServiceStateResponse = {
       forecast: {
         snapshot: { updatedAtMs: UPDATED_MS, p24: 10, p48: 19, announcement: null },
@@ -221,7 +260,7 @@ describe('service runtime and page state time zone integration', () => {
         reason: null,
         nowMs: UPDATED_MS + 1000,
       },
-      settings: { ...DEFAULT_ALERT_SETTINGS, timeZone: 'auto' },
+      settings: { ...DEFAULT_ALERT_SETTINGS, timeZone: 'UTC' },
       alertState: { latched48h: false, latched24h: false, lastNotifiedAtMs: null, lastDeliveryStatus: null },
       hostTimeZone: 'America/Los_Angeles',
       revision: 1,
@@ -230,39 +269,54 @@ describe('service runtime and page state time zone integration', () => {
 
     let state = applyFetchedState(createInitialPageState(), baseState, 1000, false);
     expect(isPageStateDirty(state)).toBe(false);
-    expect(resolveDraftTimeZone(state)).toBe('auto');
+    expect(resolveDraftTimeZone(state)).toBe('UTC');
 
-    // User switches to custom IANA input and starts typing an invalid partial string.
-    state = { ...state, timeZoneMode: 'custom', timeZoneText: 'Asia/Kol' };
-    expect(isPageStateDirty(state)).toBe(true);
-    expect(resolveDraftTimeZone(state)).toBeNull();
-
-    // Remote push arrives with updated forecast and a changed threshold; custom time zone text is preserved.
-    const push = applyServiceEvent(
+    // Opening Custom without changing the value stays clean; if another tab saves a new zone, adopt it.
+    state = { ...state, timeZoneMode: 'custom', timeZoneText: 'UTC' };
+    expect(isPageStateDirty(state)).toBe(false);
+    const sameZonePush = applyServiceEvent(
       state,
-      {
-        topic: FORECAST_UPDATED_TOPIC,
-        data: {
-          ...baseState,
-          settings: { ...baseState.settings, threshold: 70 },
-          revision: 2,
-        },
-      },
+      { topic: FORECAST_UPDATED_TOPIC, data: { ...baseState, settings: { ...baseState.settings, threshold: 75 }, revision: 2 } },
+      1500,
+      false,
+    );
+    expect(sameZonePush.state.timeZoneMode).toBe('custom');
+    expect(sameZonePush.state.draft.threshold).toBe(75);
+
+    const changedZonePush = applyServiceEvent(
+      sameZonePush.state,
+      { topic: FORECAST_UPDATED_TOPIC, data: { ...baseState, settings: { ...baseState.settings, threshold: 75, timeZone: 'America/New_York' }, revision: 3 } },
+      1800,
+      false,
+    );
+    expect(changedZonePush.state.draft.timeZone).toBe('America/New_York');
+    expect(changedZonePush.state.timeZoneMode).toBe('preset');
+    expect(changedZonePush.state.timeZoneText).toBe('America/New_York');
+    expect(isPageStateDirty(changedZonePush.state)).toBe(false);
+
+    // User types a syntax-valid zone that this browser's ICU lacks; client allows submitting so host validates.
+    state = { ...changedZonePush.state, timeZoneMode: 'custom', timeZoneText: 'Mars/Phobos' };
+    expect(isPageStateDirty(state)).toBe(true);
+    expect(resolveDraftTimeZone(state)).toBe('Mars/Phobos');
+
+    // User edits invalid partial text; remote push preserves the edited custom input.
+    state = { ...state, timeZoneMode: 'custom', timeZoneText: 'Asia' };
+    expect(resolveDraftTimeZone(state)).toBeNull();
+    const partialPush = applyServiceEvent(
+      state,
+      { topic: FORECAST_UPDATED_TOPIC, data: { ...baseState, settings: { ...baseState.settings, threshold: 60 }, revision: 4 } },
       2000,
       false,
     );
-    expect(push.applied).toBe(true);
-    expect(push.state.timeZoneMode).toBe('custom');
-    expect(push.state.timeZoneText).toBe('Asia/Kol');
-    expect(push.state.draft.threshold).toBe(70);
+    expect(partialPush.state.timeZoneMode).toBe('custom');
+    expect(partialPush.state.timeZoneText).toBe('Asia');
+    expect(partialPush.state.draft.threshold).toBe(60);
 
     // User finishes valid custom IANA zone and saves.
-    state = { ...push.state, timeZoneText: 'Asia/Kolkata', draft: { ...push.state.draft, timeZone: 'Asia/Kolkata' } };
-    expect(resolveDraftTimeZone(state)).toBe('Asia/Kolkata');
-
+    state = { ...partialPush.state, timeZoneText: 'Asia/Kolkata', draft: { ...partialPush.state.draft, timeZone: 'Asia/Kolkata' } };
     const saved = applySavedState(
       state,
-      { ...baseState, settings: { ...state.draft, timeZone: 'Asia/Kolkata' }, revision: 3 },
+      { ...baseState, settings: { ...state.draft, timeZone: 'Asia/Kolkata' }, revision: 5 },
       3000,
     );
     expect(isPageStateDirty(saved)).toBe(false);
@@ -270,25 +324,25 @@ describe('service runtime and page state time zone integration', () => {
     expect(saved.timeZoneText).toBe('Asia/Kolkata');
   });
 
-  test('persisted recovery preserves opt-out when saved IANA zone is unsupported by current runtime (restart and storage recovery)', async () => {
+  test('persisted recovery preserves opt-out when saved display-settings.json zone is unsupported by current runtime', async () => {
     await withTempDir(async (dir) => {
       const settingsFile = join(dir, 'alert-settings.json');
-      const optedOutWithNewZone = {
-        ...DEFAULT_ALERT_SETTINGS,
+      const displayFile = join(dir, 'display-settings.json');
+      const optedOutCore = {
         enabled: false,
         threshold: 65,
-        timeZone: 'Mars/Phobos', // Well-formed Area/Location syntax, unsupported by local ICU.
+        notify48h: true,
+        notify24h: true,
+        notifyGlobalReset: true,
+        notifyBankedGrant: true,
       };
-      // Strict PUT validation still rejects unsupported zones.
-      expect(parseAlertSettings(optedOutWithNewZone)).toBeNull();
-      expect(parseWireAlertSettings(optedOutWithNewZone)?.timeZone).toBe('Mars/Phobos');
-      expect(parsePersistedAlertSettings(optedOutWithNewZone)).toEqual({
-        ...optedOutWithNewZone,
-        timeZone: 'auto',
-      });
+      expect(parseAlertSettings({ ...optedOutCore, timeZone: 'Mars/Phobos' })).toBeNull();
+      expect(parseWireAlertSettings({ ...optedOutCore, timeZone: 'Mars/Phobos' })?.timeZone).toBe('Mars/Phobos');
+      expect(parsePersistedAlertSettings({ ...optedOutCore, timeZone: 'Mars/Phobos' })?.timeZone).toBe('auto');
+      expect(parsePersistedDisplaySettings({ timeZone: 'Mars/Phobos' })).toEqual({ timeZone: 'auto' });
 
-      // Restart with unreadable-zone settings preserves enabled=false and does not delete file.
-      writeFileSync(settingsFile, JSON.stringify(optedOutWithNewZone), { mode: 0o600 });
+      writeFileSync(settingsFile, JSON.stringify(optedOutCore), { mode: 0o600 });
+      writeFileSync(displayFile, JSON.stringify({ timeZone: 'Mars/Phobos' }), { mode: 0o600 });
       const sent: GuestNotifyRequest[] = [];
       const store = createAlertStore({
         dataDir: dir,
@@ -296,17 +350,17 @@ describe('service runtime and page state time zone integration', () => {
         now: () => UPDATED_MS + 1000,
       });
       expect(existsSync(settingsFile)).toBe(true);
-      expect(store.getSettings()).toEqual({ ...optedOutWithNewZone, timeZone: 'auto' });
+      expect(store.getSettings()).toEqual({ ...optedOutCore, timeZone: 'auto' });
 
       // Transient permission error followed by storage recovery still preserves enabled=false.
-      chmodSync(settingsFile, 0o000);
+      chmodSync(displayFile, 0o000);
       const recoveringStore = createAlertStore({
         dataDir: dir,
         notify: async (req) => { sent.push(req); return { delivered: true }; },
         now: () => UPDATED_MS + 1000,
       });
       expect(recoveringStore.isStorageHealthy()).toBe(false);
-      chmodSync(settingsFile, 0o600);
+      chmodSync(displayFile, 0o600);
 
       const obs: ForecastObservation = {
         snapshot: {
@@ -339,15 +393,14 @@ describe('service runtime and page state time zone integration', () => {
       },
       settings: { ...DEFAULT_ALERT_SETTINGS, timeZone: 'Mars/Phobos' },
       alertState: { latched48h: false, latched24h: false, lastNotifiedAtMs: null, lastDeliveryStatus: null },
-      hostTimeZone: 'Venus/Maxwell',
+      hostTimeZone: 'PST8PDT',
       revision: 1,
       generation: 'gen-1',
     });
     expect(wireState).not.toBeNull();
     expect(wireState!.settings.timeZone).toBe('Mars/Phobos');
-    expect(wireState!.hostTimeZone).toBe('Venus/Maxwell');
+    expect(wireState!.hostTimeZone).toBe('PST8PDT');
 
-    // Explicit UTC fallback (never silently substituting the browser local timezone).
     expect(resolveTimeZoneInfo('Mars/Phobos', 'America/Los_Angeles')).toEqual({
       timeZone: 'UTC',
       fellBackToUtc: true,
@@ -358,9 +411,8 @@ describe('service runtime and page state time zone integration', () => {
       fellBackToUtc: true,
       requested: 'Venus/Maxwell',
     });
-    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'auto', hostTimeZone: 'Venus/Maxwell', locale: 'en-US' })).toBe('Dec 20, 00:00 UTC');
+    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'auto', hostTimeZone: 'UTC', locale: 'en-US' })).toBe('Jan 16, 00:00 UTC');
 
-    // User can still toggle alerts off while leaving the server-approved zone untouched.
     let page = applyFetchedState(createInitialPageState(), wireState!, 1000, false);
     expect(page.settingsLoaded).toBe(true);
     expect(resolveDraftTimeZone(page)).toBe('Mars/Phobos');
@@ -384,10 +436,10 @@ describe('service runtime and page state time zone integration', () => {
         mode: 'announced',
         updated_at: new Date(UPDATED_MS).toISOString(),
         probabilities: { rounded_24h: 10, rounded_48h: 19 },
-        last_reset_at: '2026-12-12T04:00:02.000Z',
+        last_reset_at: SYNTHETIC_LAST_RESET_AT,
         official_signal: {
-          tweet_id: '2134162240869916889',
-          at: '2026-12-19T05:41:43.000Z',
+          tweet_id: SYNTHETIC_POST_ID,
+          at: SYNTHETIC_SIGNAL_AT,
           kind: 'signal',
           signal_type: 'dated_commitment',
           delivery_destination: 'alerts',
@@ -416,7 +468,6 @@ describe('service runtime and page state time zone integration', () => {
         { locale: 'en-US' },
       );
 
-      // Concurrent fresh /quota requests with differing locales.
       const enPromise = runtime.handlers.readUsage({ locale: 'en-US' });
       const dePromise = runtime.handlers.readUsage({ locale: 'de-DE' });
       releaseFetch();
@@ -433,17 +484,15 @@ describe('service runtime and page state time zone integration', () => {
         enUsage.usage?.windows['Expected by']?.valueLabel,
       );
 
-      // Cached cooldown read with a third locale also formats in that request's locale.
       const frUsage = await runtime.handlers.readUsage({ locale: 'fr-FR' });
       expect(fetchCalls).toBe(1);
       expect(frUsage.usage?.windows['Expected by']?.valueLabel).toBe(
         formatTimestamp(DEADLINE_MS, { timeZone: 'America/Los_Angeles', locale: 'fr-FR' }),
       );
 
-      // Shared notification locale remained en-US despite de-DE and fr-FR /quota requests.
       await runtime.flushAlerts();
       expect(sent).toHaveLength(1);
-      expect(sent[0].body).toContain('Expected by Dec 19, 4:00 PM PST');
+      expect(sent[0].body).toContain('Expected by Jan 15, 4:00 PM PST');
     });
   });
 });

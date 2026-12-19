@@ -11,8 +11,7 @@ import {
 import {
   AUTO_TIME_ZONE,
   COMMON_TIME_ZONES,
-  isWellFormedTimeZone,
-  normalizeTimeZoneInput,
+  normalizeTimeZoneSyntax,
 } from '../timezone';
 
 const MAX_RETIRED_GENERATIONS = 16;
@@ -77,18 +76,11 @@ export function parseThresholdText(raw: string): number | null {
 
 export function resolveDraftTimeZone(state: PageState): string | null {
   if (state.timeZoneMode === 'custom') {
-    const trimmed = state.timeZoneText.trim();
-    // Preserve an untouched service-approved zone even if this browser's ICU database lacks it,
-    // so the user can still change other settings or disable alerts without being locked out.
-    if (trimmed === state.savedSettings.timeZone && isWellFormedTimeZone(trimmed)) {
-      return trimmed;
-    }
-    return normalizeTimeZoneInput(state.timeZoneText);
+    // Validate IANA syntax client-side and let the host service validate ICU support on PUT /settings,
+    // so remote browsers with older tzdata can select zones supported by the host.
+    return normalizeTimeZoneSyntax(state.timeZoneText);
   }
-  if (state.draft.timeZone === state.savedSettings.timeZone && isWellFormedTimeZone(state.draft.timeZone)) {
-    return state.draft.timeZone;
-  }
-  return normalizeTimeZoneInput(state.draft.timeZone);
+  return normalizeTimeZoneSyntax(state.draft.timeZone);
 }
 
 export function isPageStateDirty(state: PageState): boolean {
@@ -203,16 +195,11 @@ function mergeSettingsWithDraft(
     || prevDraft.threshold !== prevSaved.threshold;
 
   const parsedTimeZone = prevTimeZoneMode === 'custom'
-    ? (prevTimeZoneText.trim() === prevSaved.timeZone && isWellFormedTimeZone(prevTimeZoneText.trim())
-      ? prevSaved.timeZone
-      : normalizeTimeZoneInput(prevTimeZoneText))
-    : (prevDraft.timeZone === prevSaved.timeZone && isWellFormedTimeZone(prevDraft.timeZone)
-      ? prevSaved.timeZone
-      : normalizeTimeZoneInput(prevDraft.timeZone));
+    ? normalizeTimeZoneSyntax(prevTimeZoneText)
+    : normalizeTimeZoneSyntax(prevDraft.timeZone);
   const timeZoneEdited = parsedTimeZone === null
     || parsedTimeZone !== prevSaved.timeZone
-    || prevDraft.timeZone !== prevSaved.timeZone
-    || (prevTimeZoneMode === 'custom' && timeZoneModeFor(prevSaved.timeZone) !== 'custom');
+    || prevDraft.timeZone !== prevSaved.timeZone;
 
   const draft: AlertSettings = {
     enabled: prevDraft.enabled !== prevSaved.enabled ? prevDraft.enabled : nextSaved.enabled,
@@ -228,8 +215,13 @@ function mergeSettingsWithDraft(
     timeZone: timeZoneEdited ? prevDraft.timeZone : nextSaved.timeZone,
   };
   const thresholdText = thresholdEdited ? prevThresholdText : String(nextSaved.threshold);
-  const timeZoneMode = timeZoneEdited ? prevTimeZoneMode : timeZoneModeFor(nextSaved.timeZone);
-  const timeZoneText = timeZoneEdited ? prevTimeZoneText : nextSaved.timeZone;
+  const keepCustomForSameSaved = !timeZoneEdited
+    && prevTimeZoneMode === 'custom'
+    && nextSaved.timeZone === prevSaved.timeZone;
+  const timeZoneMode = timeZoneEdited || keepCustomForSameSaved
+    ? prevTimeZoneMode
+    : timeZoneModeFor(nextSaved.timeZone);
+  const timeZoneText = timeZoneEdited || keepCustomForSameSaved ? prevTimeZoneText : nextSaved.timeZone;
   return { draft, thresholdText, timeZoneMode, timeZoneText };
 }
 

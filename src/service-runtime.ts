@@ -3,7 +3,7 @@ import type { JsonValue, QuotaProviderUsageData, ServiceHost, ServiceScheduleReq
 import { createAlertStore } from './alerts';
 import {
   FORECAST_UPDATED_TOPIC,
-  type AlertSettings,
+  type AlertSettingsUpdate,
   type ServiceStateResponse,
   type TestNotifyResponse,
 } from './alerts-contract';
@@ -272,7 +272,7 @@ export function createServiceRuntime({
   };
 
   const saveSettings = async (
-    settings: AlertSettings,
+    settings: AlertSettingsUpdate,
     context?: ServiceRequestContext,
   ): Promise<ServiceStateResponse> => {
     const locale = pickLocale(context?.locale);

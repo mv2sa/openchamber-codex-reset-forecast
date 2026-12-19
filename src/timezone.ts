@@ -7,6 +7,7 @@ export const MAX_TIME_ZONE_LENGTH = 64;
 const DEFAULT_FORMAT_LOCALE = 'en';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 const IANA_TIME_ZONE_RE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+const HOST_TIME_ZONE_RE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){0,2}$/;
 
 export type TimeZonePreset = {
   value: string;
@@ -38,12 +39,22 @@ function safeFormatLocale(locale: unknown): string {
   }
 }
 
+function isRuntimeSupportedZone(zone: string): boolean {
+  if (zone === 'UTC') return true;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function formatUtcTime(ms: number): string {
   const d = new Date(ms);
   return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} UTC`;
 }
 
-// Pure wire syntax check (does not depend on the local runtime's ICU tzdata version).
+// Pure wire syntax checks (independent of the local runtime's ICU tzdata version).
 export function isWellFormedIanaTimeZone(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   if (value.length === 0 || value.length > MAX_TIME_ZONE_LENGTH) return false;
@@ -51,20 +62,27 @@ export function isWellFormedIanaTimeZone(value: unknown): value is string {
   return value === 'UTC' || IANA_TIME_ZONE_RE.test(value);
 }
 
+// Host-reported zones may include legacy single-token IDs like PST8PDT or CET.
+export function isWellFormedHostTimeZone(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (value.length === 0 || value.length > MAX_TIME_ZONE_LENGTH) return false;
+  if (value !== value.trim()) return false;
+  return HOST_TIME_ZONE_RE.test(value);
+}
+
 export function isWellFormedTimeZone(value: unknown): value is string {
   return value === AUTO_TIME_ZONE || isWellFormedIanaTimeZone(value);
 }
 
-// Checks both syntax AND support in the current runtime's Intl/ICU database.
+// Strict validation for user-configured time zones (syntax + runtime ICU support).
 export function isValidIanaTimeZone(value: unknown): value is string {
   if (!isWellFormedIanaTimeZone(value)) return false;
-  if (value === 'UTC') return true;
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: value });
-    return true;
-  } catch {
-    return false;
-  }
+  return isRuntimeSupportedZone(value);
+}
+
+export function isValidHostTimeZone(value: unknown): value is string {
+  if (!isWellFormedHostTimeZone(value)) return false;
+  return isRuntimeSupportedZone(value);
 }
 
 export function isValidTimeZone(value: unknown): value is string {
@@ -72,18 +90,25 @@ export function isValidTimeZone(value: unknown): value is string {
   return isValidIanaTimeZone(value);
 }
 
-export function normalizeTimeZoneInput(raw: unknown): string | null {
+// Normalizes and checks syntax only (used in the page so the host service decides ICU support on save).
+export function normalizeTimeZoneSyntax(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (trimmed === AUTO_TIME_ZONE) return AUTO_TIME_ZONE;
   if (trimmed.toUpperCase() === 'UTC') return 'UTC';
-  return isValidIanaTimeZone(trimmed) ? trimmed : null;
+  return isWellFormedIanaTimeZone(trimmed) ? trimmed : null;
+}
+
+export function normalizeTimeZoneInput(raw: unknown): string | null {
+  const syntax = normalizeTimeZoneSyntax(raw);
+  if (syntax === null) return null;
+  return isValidTimeZone(syntax) ? syntax : null;
 }
 
 export function getHostTimeZone(): string {
   try {
     const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (isValidIanaTimeZone(resolved)) return resolved;
+    if (isValidHostTimeZone(resolved)) return resolved;
   } catch {
     /* Fall back to UTC if host timezone is unavailable. */
   }
@@ -99,7 +124,7 @@ export type ResolvedTimeZone = {
 export function resolveTimeZoneInfo(setting: string | undefined, hostTimeZone?: string): ResolvedTimeZone {
   if (!setting || setting === AUTO_TIME_ZONE) {
     if (hostTimeZone !== undefined) {
-      if (isValidIanaTimeZone(hostTimeZone)) {
+      if (isValidHostTimeZone(hostTimeZone)) {
         return { timeZone: hostTimeZone, fellBackToUtc: false, requested: hostTimeZone };
       }
       // Do not silently substitute a remote browser's local zone for an unrecognized server hostTimeZone.

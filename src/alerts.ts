@@ -5,15 +5,20 @@ import type { GuestNotifyRequest, GuestNotifyResult } from '@openchamber/sdk';
 import {
   DEFAULT_ALERT_SETTINGS,
   HYSTERESIS_POINTS,
-  parseAlertSettings,
+  parseCoreAlertSettings,
   parsePersistedAlertSettings,
+  parsePersistedDisplaySettings,
+  parseSettingsUpdate,
   type AlertDeliveryStatus,
   type AlertSettings,
+  type AlertSettingsUpdate,
   type AlertStateSummary,
+  type PersistedCoreAlertSettings,
+  type PersistedDisplaySettings,
   type TestNotifyResponse,
 } from './alerts-contract';
 import type { ForecastObservation, ForecastSnapshot } from './forecast';
-import { formatTimestamp } from './timezone';
+import { DEFAULT_TIME_ZONE, formatTimestamp } from './timezone';
 
 const MAX_STORE_BYTES = 4_096;
 const MAX_EPOCH_MS = 8_640_000_000_000_000;
@@ -340,15 +345,66 @@ export function createAlertStore({
     throw new Error('Service storage unavailable');
   }
   const settingsFile = join(dataDir, 'alert-settings.json');
+  const displayFile = join(dataDir, 'display-settings.json');
   const stateFile = join(dataDir, 'alert-state.json');
 
-  const initialSettings = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+  const coreFallback: PersistedCoreAlertSettings = {
+    enabled: DEFAULT_ALERT_SETTINGS.enabled,
+    threshold: DEFAULT_ALERT_SETTINGS.threshold,
+    notify48h: DEFAULT_ALERT_SETTINGS.notify48h,
+    notify24h: DEFAULT_ALERT_SETTINGS.notify24h,
+    notifyGlobalReset: DEFAULT_ALERT_SETTINGS.notifyGlobalReset,
+    notifyBankedGrant: DEFAULT_ALERT_SETTINGS.notifyBankedGrant,
+  };
+  const displayFallback: PersistedDisplaySettings = { timeZone: DEFAULT_TIME_ZONE };
+
+  const toCoreSettings = (value: AlertSettings): PersistedCoreAlertSettings => ({
+    enabled: value.enabled,
+    threshold: value.threshold,
+    notify48h: value.notify48h,
+    notify24h: value.notify24h,
+    notifyGlobalReset: value.notifyGlobalReset,
+    notifyBankedGrant: value.notifyBankedGrant,
+  });
+
+  // Read alert-settings.json (strict 6-key format, also accepting a 7-key file if present)
+  // and display-settings.json (keeps alert-settings.json 100% rollback-compatible with v0.3.1).
+  const readCombinedSettings = (): {
+    settingsOk: boolean;
+    displayOk: boolean;
+    value: AlertSettings;
+  } => {
+    const coreRead = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+    const displayRead = readJsonFile(displayFile, parsePersistedDisplaySettings, { ...displayFallback });
+    const hasDisplayFile = (() => {
+      try { statSync(displayFile); return true; } catch { return false; }
+    })();
+    const timeZone = hasDisplayFile && displayRead.ok ? displayRead.value.timeZone : coreRead.value.timeZone;
+    return {
+      settingsOk: coreRead.ok,
+      displayOk: displayRead.ok,
+      value: {
+        ...coreFallback,
+        enabled: coreRead.value.enabled,
+        threshold: coreRead.value.threshold,
+        notify48h: coreRead.value.notify48h,
+        notify24h: coreRead.value.notify24h,
+        notifyGlobalReset: coreRead.value.notifyGlobalReset,
+        notifyBankedGrant: coreRead.value.notifyBankedGrant,
+        timeZone,
+      },
+    };
+  };
+
+  const initialCombined = readCombinedSettings();
   const initialState = readJsonFile(stateFile, parseAlertState, { ...EMPTY_ALERT_STATE });
-  let settings: AlertSettings = initialSettings.value;
+  let settings: AlertSettings = initialCombined.value;
   let state: AlertState = initialState.value;
-  let settingsUnreadable = !initialSettings.ok;
+  let settingsUnreadable = !initialCombined.settingsOk;
+  let displayUnreadable = !initialCombined.displayOk;
   let stateUnreadable = !initialState.ok;
   let settingsWriteFailed = false;
+  let displayWriteFailed = false;
   let stateDirty = false;
   let settingsRevision = 0;
   let queue: Promise<void> = Promise.resolve();
@@ -373,8 +429,18 @@ export function createAlertStore({
     if (settingsUnreadable) {
       const retry = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
       if (retry.ok) {
-        settings = retry.value;
+        settings = {
+          ...toCoreSettings(retry.value),
+          timeZone: displayUnreadable ? retry.value.timeZone : settings.timeZone,
+        };
         settingsUnreadable = false;
+      }
+    }
+    if (displayUnreadable) {
+      const retry = readJsonFile(displayFile, parsePersistedDisplaySettings, { ...displayFallback });
+      if (retry.ok) {
+        settings = { ...settings, timeZone: retry.value.timeZone };
+        displayUnreadable = false;
       }
     }
     if (stateUnreadable) {
@@ -384,11 +450,19 @@ export function createAlertStore({
         stateUnreadable = false;
       }
     }
-    if (settingsUnreadable || stateUnreadable) return false;
+    if (settingsUnreadable || displayUnreadable || stateUnreadable) return false;
     if (settingsWriteFailed) {
       try {
-        writeJsonFileAtomic(settingsFile, settings);
+        writeJsonFileAtomic(settingsFile, toCoreSettings(settings));
         settingsWriteFailed = false;
+      } catch {
+        return false;
+      }
+    }
+    if (displayWriteFailed) {
+      try {
+        writeJsonFileAtomic(displayFile, { timeZone: settings.timeZone });
+        displayWriteFailed = false;
       } catch {
         return false;
       }
@@ -441,19 +515,36 @@ export function createAlertStore({
     return run;
   };
 
-  const updateSettings = (next: AlertSettings, currentSnapshot: ForecastSnapshot | null): AlertSettings => {
-    const validated = parseAlertSettings(next);
-    if (!validated) throw new Error('Invalid alert settings');
+  const updateSettings = (next: AlertSettingsUpdate, currentSnapshot: ForecastSnapshot | null): AlertSettings => {
+    const parsed = parseSettingsUpdate(next);
+    if (!parsed) throw new Error('Invalid alert settings');
+    const validated: AlertSettings = {
+      ...parsed,
+      // Preserve saved timeZone when a legacy 6-field PUT /settings omits it.
+      timeZone: parsed.timeZone ?? settings.timeZone,
+    };
+    const core = parseCoreAlertSettings(toCoreSettings(validated));
+    if (!core) throw new Error('Invalid alert settings');
     const thresholdChanged = validated.threshold !== settings.threshold;
+    if (parsed.timeZone !== undefined || validated.timeZone !== DEFAULT_TIME_ZONE) {
+      try {
+        writeJsonFileAtomic(displayFile, { timeZone: validated.timeZone });
+      } catch (error) {
+        displayWriteFailed = true;
+        throw error;
+      }
+      displayWriteFailed = false;
+    }
     try {
-      writeJsonFileAtomic(settingsFile, validated);
+      writeJsonFileAtomic(settingsFile, core);
     } catch (error) {
       settingsWriteFailed = true;
       throw error;
     }
+    settingsWriteFailed = false;
     settings = validated;
     settingsUnreadable = false;
-    settingsWriteFailed = false;
+    displayUnreadable = false;
     settingsRevision += 1;
     if (thresholdChanged && !stateUnreadable) {
       const reconciled = reconcileStateForSettingsChange(state, validated, currentSnapshot);

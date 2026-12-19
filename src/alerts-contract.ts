@@ -3,7 +3,7 @@ import { isValidSnapshot, type ForecastSnapshot } from './forecast';
 import {
   DEFAULT_TIME_ZONE,
   isValidTimeZone,
-  isWellFormedIanaTimeZone,
+  isWellFormedHostTimeZone,
   isWellFormedTimeZone,
 } from './timezone';
 
@@ -168,6 +168,91 @@ function parseAlertSettingsWithMode(raw: unknown, mode: ParseSettingsMode): Aler
   };
 }
 
+export type AlertSettingsUpdate = Omit<AlertSettings, 'timeZone'> & {
+  timeZone?: string;
+};
+
+export type PersistedCoreAlertSettings = Omit<AlertSettings, 'timeZone'>;
+
+export type PersistedDisplaySettings = {
+  timeZone: string;
+};
+
+export function parseCoreAlertSettings(raw: unknown): PersistedCoreAlertSettings | null {
+  if (!isObj(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== REQUIRED_SETTINGS_KEYS.length) return null;
+  for (const key of REQUIRED_SETTINGS_KEYS) {
+    if (!Object.hasOwn(raw, key)) return null;
+  }
+  if (
+    typeof raw.enabled !== 'boolean'
+    || !isValidThreshold(raw.threshold)
+    || typeof raw.notify48h !== 'boolean'
+    || typeof raw.notify24h !== 'boolean'
+    || typeof raw.notifyGlobalReset !== 'boolean'
+    || typeof raw.notifyBankedGrant !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    enabled: raw.enabled,
+    threshold: raw.threshold,
+    notify48h: raw.notify48h,
+    notify24h: raw.notify24h,
+    notifyGlobalReset: raw.notifyGlobalReset,
+    notifyBankedGrant: raw.notifyBankedGrant,
+  };
+}
+
+export function parsePersistedDisplaySettings(raw: unknown): PersistedDisplaySettings | null {
+  if (!isObj(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || !Object.hasOwn(raw, 'timeZone')) return null;
+  if (!isWellFormedTimeZone(raw.timeZone)) return null;
+  // Recover gracefully to auto if a previously saved IANA zone is unsupported by the current runtime.
+  return { timeZone: isValidTimeZone(raw.timeZone) ? raw.timeZone : DEFAULT_TIME_ZONE };
+}
+
+export function parseSettingsUpdate(raw: unknown): AlertSettingsUpdate | null {
+  if (!isObj(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.some((key) => !ALLOWED_SETTINGS_KEYS.has(key))) return null;
+  for (const key of REQUIRED_SETTINGS_KEYS) {
+    if (!Object.hasOwn(raw, key)) return null;
+  }
+  if (
+    typeof raw.enabled !== 'boolean'
+    || !isValidThreshold(raw.threshold)
+    || typeof raw.notify48h !== 'boolean'
+    || typeof raw.notify24h !== 'boolean'
+    || typeof raw.notifyGlobalReset !== 'boolean'
+    || typeof raw.notifyBankedGrant !== 'boolean'
+  ) {
+    return null;
+  }
+  if (Object.hasOwn(raw, 'timeZone')) {
+    if (!isValidTimeZone(raw.timeZone)) return null;
+    return {
+      enabled: raw.enabled,
+      threshold: raw.threshold,
+      notify48h: raw.notify48h,
+      notify24h: raw.notify24h,
+      notifyGlobalReset: raw.notifyGlobalReset,
+      notifyBankedGrant: raw.notifyBankedGrant,
+      timeZone: raw.timeZone,
+    };
+  }
+  return {
+    enabled: raw.enabled,
+    threshold: raw.threshold,
+    notify48h: raw.notify48h,
+    notify24h: raw.notify24h,
+    notifyGlobalReset: raw.notifyGlobalReset,
+    notifyBankedGrant: raw.notifyBankedGrant,
+  };
+}
+
 export function parseAlertSettings(raw: unknown): AlertSettings | null {
   return parseAlertSettingsWithMode(raw, 'strict');
 }
@@ -205,7 +290,7 @@ export function parseServiceStateResponse(raw: unknown): ServiceStateResponse | 
   if (raw.revision !== undefined && !isRevision(raw.revision)) return null;
   if (raw.generation !== undefined && !isGeneration(raw.generation)) return null;
   const locale = typeof raw.locale === 'string' && isOpenChamberLocale(raw.locale) ? raw.locale : undefined;
-  const hostTimeZone = isWellFormedIanaTimeZone(raw.hostTimeZone) ? raw.hostTimeZone : undefined;
+  const hostTimeZone = isWellFormedHostTimeZone(raw.hostTimeZone) ? raw.hostTimeZone : undefined;
 
   return {
     forecast: {

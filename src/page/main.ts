@@ -30,7 +30,7 @@ import {
   AUTO_TIME_ZONE,
   COMMON_TIME_ZONES,
   formatTimestamp,
-  normalizeTimeZoneInput,
+  normalizeTimeZoneSyntax,
   resolveTimeZoneInfo,
 } from '../timezone';
 import {
@@ -135,8 +135,9 @@ function mountApp() {
 
   const isDirty = (): boolean => isPageStateDirty(pageState);
 
-  function activeHostTimeZone(): string | undefined {
-    return pageState.serviceState?.hostTimeZone;
+  function activeHostTimeZone(): string {
+    // When a legacy service omits hostTimeZone, default to UTC so remote browsers match server Usage/alerts.
+    return pageState.serviceState?.hostTimeZone ?? 'UTC';
   }
 
   function effectiveDisplayTimeZone(): string {
@@ -154,8 +155,8 @@ function mountApp() {
   let renderedHostTimeZoneLabel: string | undefined;
 
   function syncTimeZoneOptions() {
-    const hostTz = activeHostTimeZone();
-    const autoLabel = hostTz ? `Host local (${hostTz})` : 'Host local time';
+    const reportedHostTz = pageState.serviceState?.hostTimeZone;
+    const autoLabel = reportedHostTz ? `Host local (${reportedHostTz})` : 'Host local time';
     if (renderedHostTimeZoneLabel === autoLabel && timeZoneSelect.options.length > 0) return;
     renderedHostTimeZoneLabel = autoLabel;
     const options = [
@@ -334,8 +335,8 @@ function mountApp() {
     if (selected === CUSTOM_TIME_ZONE_OPTION) {
       const initialText = pageState.timeZoneMode === 'custom'
         ? pageState.timeZoneText
-        : (pageState.draft.timeZone === AUTO_TIME_ZONE ? (activeHostTimeZone() ?? '') : pageState.draft.timeZone);
-      const parsed = normalizeTimeZoneInput(initialText);
+        : (pageState.draft.timeZone === AUTO_TIME_ZONE ? (pageState.serviceState?.hostTimeZone ?? '') : pageState.draft.timeZone);
+      const parsed = normalizeTimeZoneSyntax(initialText);
       pageState = {
         ...pageState,
         timeZoneMode: 'custom',
@@ -343,7 +344,7 @@ function mountApp() {
         draft: parsed !== null ? { ...pageState.draft, timeZone: parsed } : pageState.draft,
       };
     } else {
-      const parsed = normalizeTimeZoneInput(selected);
+      const parsed = normalizeTimeZoneSyntax(selected);
       if (parsed !== null) {
         pageState = {
           ...pageState,
@@ -357,7 +358,7 @@ function mountApp() {
   };
   const onTimeZoneCustomInput = () => {
     const text = timeZoneCustom.value;
-    const parsed = normalizeTimeZoneInput(text);
+    const parsed = normalizeTimeZoneSyntax(text);
     pageState = {
       ...pageState,
       timeZoneMode: 'custom',

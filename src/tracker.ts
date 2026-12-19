@@ -12,8 +12,8 @@ import {
   type ServiceScheduleRequest,
 } from '@openchamber/sdk';
 import {
-  parseAlertSettings,
-  type AlertSettings,
+  parseSettingsUpdate,
+  type AlertSettingsUpdate,
   type ServiceStateResponse,
   type TestNotifyResponse,
 } from './alerts-contract';
@@ -42,7 +42,7 @@ type Dependencies = {
 type ExtraServiceHandlers = {
   runSchedule?: (request: ServiceScheduleRequest, context?: ServiceRequestContext) => Promise<{ ok: true; skipped?: string }>;
   readState?: (context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
-  saveSettings?: (settings: AlertSettings, context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
+  saveSettings?: (settings: AlertSettingsUpdate, context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
   refreshState?: (context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
   testNotify?: (context?: ServiceRequestContext) => Promise<TestNotifyResponse>;
 };
@@ -280,7 +280,7 @@ export function createService(token: string, dependencies: ServiceDependencies):
         let json: unknown;
         try { json = JSON.parse(raw); }
         catch { send(res, 400, { error: 'Invalid JSON payload.' }); return; }
-        const parsed = parseAlertSettings(json);
+        const parsed = parseSettingsUpdate(json);
         if (!parsed) {
           send(res, 400, { error: 'Invalid settings. Threshold must be 1 to 100 and timeZone must be auto, UTC, or a valid IANA time zone.' });
           return;
