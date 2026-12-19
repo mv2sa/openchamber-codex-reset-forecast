@@ -34,6 +34,12 @@ Open **Extension pages → Codex reset forecast** to configure reset alerts:
 - **Display time zone:** Choose **Host local time** (default), **UTC**, a common regional preset, or any valid IANA time zone (such as `America/Los_Angeles` or `Europe/London`) to format **Expected by** and **As of** timestamps consistently across the Usage card, Forecast page, and reset notifications.
 - **Unsaved changes guard:** Leaving the page with unsaved settings prompts before discarding your edits via OpenChamber's `pageDirtyGuard`.
 
+Synthetic data in stock OpenChamber 2.11.0 (desktop web and browser-emulated phone):
+
+![Desktop Forecast and Settings page showing 12% 24h and 22% 48h reset odds, alert threshold controls, notification toggles, and Pacific Time display time zone](docs/screenshots/settings-desktop.png)
+
+<img src="docs/screenshots/settings-mobile.png" alt="Mobile Forecast and Settings page on an emulated phone showing live reset odds and threshold controls" width="390">
+
 ## Read the forecast
 
 An independent tracker estimates the chances of a global reset. **As of** shows the tracker's update time in your configured time zone (defaulting to the host's local time zone). Both the 24-hour and 48-hour windows start at that time.
