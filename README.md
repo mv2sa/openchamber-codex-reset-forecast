@@ -17,7 +17,7 @@ The extension comes prebuilt. You don't need an OpenAI login or API key.
    https://github.com/mv2sa/openchamber-codex-reset-forecast
    ```
 
-   Or download the [prebuilt v0.3.1 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.3.1/openchamber-codex-reset-forecast-0.3.1.zip) and drop it onto the same field.
+   Or download the [prebuilt v0.3.2 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.3.2/openchamber-codex-reset-forecast-0.3.2.zip) and drop it onto the same field.
 3. Review **Run a local service** (with hourly scheduled check) and **Send notifications**. The service has the full permissions of the user running OpenChamber on the host. Choose **Allow and enable** only if you trust the extension.
 4. To receive desktop and phone alerts, turn on **Codex reset forecast** under **Settings → Notifications** (OpenChamber starts every extension muted).
 
@@ -31,11 +31,12 @@ Open **Extension pages → Codex reset forecast** to configure reset alerts:
 - **Anti-spam re-arming:** Each window stays latched after firing until its probability drops at least 10 percentage points below your threshold or a confirmed reset advances `last_reset_at`.
 - **Official announcements:** Toggle alerts for active **Global reset** commitments (replacing the forecast alert tag) and **Banked grant** announcements (separate tag).
 - **Test notification:** Use **Send test notification** on the settings page to verify that **Settings → Notifications → Codex reset forecast** is enabled.
-- **Unsaved changes guard:** Leaving the page with unsaved notification settings prompts before discarding your edits via OpenChamber's `pageDirtyGuard`.
+- **Display time zone:** Choose **Host local time** (default), **UTC**, a common regional preset, or any valid IANA time zone (such as `America/Los_Angeles` or `Europe/London`) to format **Expected by** and **As of** timestamps consistently across the Usage card, Forecast page, and reset notifications.
+- **Unsaved changes guard:** Leaving the page with unsaved settings prompts before discarding your edits via OpenChamber's `pageDirtyGuard`.
 
 ## Read the forecast
 
-An independent tracker estimates the chances of a global reset. **As of** shows the tracker's update time in UTC. Both the 24-hour and 48-hour windows start at that time.
+An independent tracker estimates the chances of a global reset. **As of** shows the tracker's update time in your configured time zone (defaulting to the host's local time zone). Both the 24-hour and 48-hour windows start at that time.
 
 Switching between **Used** and **Remaining** leaves the estimates unchanged. Check the separate **Codex** card for your own quota.
 
@@ -105,4 +106,4 @@ bun run check
 
 The check rebuilds `service/main.js` and `page/main.js`, checks their syntax, runs offline tests, validates the extension with the SDK, and verifies the ZIP and staged install folder. Commit the generated bundles with their source so repository and folder installs need no build step.
 
-For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.3.1.zip` makes a separate copy, so later edits in the repository won't change the running extension.
+For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.3.2.zip` makes a separate copy, so later edits in the repository won't change the running extension.

@@ -9,6 +9,7 @@ import {
   renderSnapshot,
   type ForecastObservation,
   type ForecastSnapshot,
+  type RenderFormatOptions,
 } from './forecast';
 import { createTracker } from './tracker';
 
@@ -22,6 +23,7 @@ export type ForecastControllerOptions = {
   now?: () => number;
   fetchTimeoutMs?: number;
   onFreshForecast?: (observation: ForecastObservation, atMs: number) => void | Promise<void>;
+  getFormatOptions?: () => RenderFormatOptions | undefined;
 };
 
 export function createForecastController({
@@ -30,12 +32,14 @@ export function createForecastController({
   now = Date.now,
   fetchTimeoutMs,
   onFreshForecast,
+  getFormatOptions,
 }: ForecastControllerOptions) {
   const file = join(dataDir, 'forecast-cache.json');
   let snapshot: ForecastSnapshot | null = null;
   let dirty = false;
   let lastReason: 'retry-unknown' | 'storage' | null = null;
   let lastFetchStale = false;
+  let lastMappedAt = 0;
   let pendingFresh: { observation: ForecastObservation; atMs: number } | null = null;
   let pendingEval: Promise<void> = Promise.resolve();
 
@@ -102,8 +106,9 @@ export function createForecastController({
           pendingFresh = { observation: obs, atMs: at };
         }
         lastFetchStale = false;
+        lastMappedAt = at;
         lastReason = dirty ? 'storage' : null;
-        return renderSnapshot(snapshot, at, false, dirty ? 'storage' : undefined);
+        return renderSnapshot(snapshot, at, false, dirty ? 'storage' : undefined, getFormatOptions?.());
       },
     });
     try {
@@ -117,14 +122,15 @@ export function createForecastController({
     lastReason = 'storage';
   }
 
-  const readUsage = async (): Promise<QuotaProviderUsageData> => {
+  const readUsage = async (formatOptions?: RenderFormatOptions): Promise<QuotaProviderUsageData> => {
+    const activeFormat = formatOptions ?? getFormatOptions?.();
     try {
       current();
       flush();
       if (!tracker) {
         lastFetchStale = true;
         lastReason = 'storage';
-        return { ...renderSnapshot(current(), now(), true, 'storage'), error: 'Forecast storage unavailable' };
+        return { ...renderSnapshot(current(), now(), true, 'storage', activeFormat), error: 'Forecast storage unavailable' };
       }
       const result = await tracker();
       const fresh = pendingFresh;
@@ -136,19 +142,24 @@ export function createForecastController({
           .catch(() => undefined)
           .then(() => Promise.resolve(onFreshForecast(fresh.observation, fresh.atMs)).catch(() => undefined));
       }
-      if (result.ok) return result;
+      if (result.ok) {
+        if (formatOptions) {
+          return renderSnapshot(snapshot, lastMappedAt || now(), false, dirty ? 'storage' : undefined, formatOptions);
+        }
+        return result;
+      }
       lastFetchStale = true;
       if (result.error === 'Forecast storage unavailable' || result.error === 'Forecast retry time unknown') {
         const reason = result.error === 'Forecast retry time unknown' ? 'retry-unknown' : 'storage';
         lastReason = reason;
-        return { ...renderSnapshot(current(), now(), true, reason), error: result.error };
+        return { ...renderSnapshot(current(), now(), true, reason, activeFormat), error: result.error };
       }
       lastReason = dirty ? 'storage' : null;
-      return renderSnapshot(current(), now(), true, dirty ? 'storage' : undefined);
+      return renderSnapshot(current(), now(), true, dirty ? 'storage' : undefined, activeFormat);
     } catch {
       lastFetchStale = true;
       lastReason = 'storage';
-      return { ...renderSnapshot(snapshot, now(), true, 'storage'), error: 'Forecast storage unavailable' };
+      return { ...renderSnapshot(snapshot, now(), true, 'storage', activeFormat), error: 'Forecast storage unavailable' };
     }
   };
 

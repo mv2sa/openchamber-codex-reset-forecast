@@ -6,12 +6,14 @@ import {
   DEFAULT_ALERT_SETTINGS,
   HYSTERESIS_POINTS,
   parseAlertSettings,
+  parsePersistedAlertSettings,
   type AlertDeliveryStatus,
   type AlertSettings,
   type AlertStateSummary,
   type TestNotifyResponse,
 } from './alerts-contract';
-import { formatUtc, type ForecastObservation, type ForecastSnapshot } from './forecast';
+import type { ForecastObservation, ForecastSnapshot } from './forecast';
+import { formatTimestamp } from './timezone';
 
 const MAX_STORE_BYTES = 4_096;
 const MAX_EPOCH_MS = 8_640_000_000_000_000;
@@ -128,6 +130,7 @@ export function planNotifications(
   settings: AlertSettings,
   state: AlertState,
   nowMs: number,
+  locale?: string,
 ): NotificationPlan {
   const { snapshot, lastResetAtMs, announcementKey } = observation;
   let next: AlertState = { ...state };
@@ -162,7 +165,8 @@ export function planNotifications(
   }
 
   const notifications: PlannedNotification[] = [];
-  const asOf = formatUtc(snapshot.updatedAtMs);
+  const formatTime = (ms: number): string => formatTimestamp(ms, { timeZone: settings.timeZone, locale });
+  const asOf = formatTime(snapshot.updatedAtMs);
   const announcement = snapshot.announcement;
   const activeAnnouncement = announcement !== null && (announcement.deadlineMs === null || nowMs <= announcement.deadlineMs);
 
@@ -171,7 +175,7 @@ export function planNotifications(
     const key = announcementKey ?? `global:${announcement.deadlineMs ?? 'none'}`;
     if (settings.notifyGlobalReset && next.notifiedGlobalKey !== key) {
       const body = announcement.deadlineMs !== null
-        ? `Expected by ${formatUtc(announcement.deadlineMs)} · As of ${asOf} · codex-reset.com`
+        ? `Expected by ${formatTime(announcement.deadlineMs)} · As of ${asOf} · codex-reset.com`
         : `As of ${asOf} · codex-reset.com`;
       notifications.push({
         kind: 'global',
@@ -225,7 +229,7 @@ export function planNotifications(
     const key = announcementKey ?? `banked:${announcement.deadlineMs ?? 'none'}`;
     if (settings.notifyBankedGrant && next.notifiedBankedKey !== key) {
       const body = announcement.deadlineMs !== null
-        ? `Expected by ${formatUtc(announcement.deadlineMs)} · Eligibility varies by account · codex-reset.com`
+        ? `Expected by ${formatTime(announcement.deadlineMs)} · Eligibility varies by account · codex-reset.com`
         : 'Eligibility varies by account · codex-reset.com';
       notifications.push({
         kind: 'banked',
@@ -325,10 +329,12 @@ export function createAlertStore({
   dataDir,
   notify,
   now = Date.now,
+  getLocale,
 }: {
   dataDir: string;
   notify: NotifySender;
   now?: () => number;
+  getLocale?: () => string;
 }) {
   if (!isAbsolute(dataDir) || !statSync(dataDir).isDirectory()) {
     throw new Error('Service storage unavailable');
@@ -336,7 +342,7 @@ export function createAlertStore({
   const settingsFile = join(dataDir, 'alert-settings.json');
   const stateFile = join(dataDir, 'alert-state.json');
 
-  const initialSettings = readJsonFile(settingsFile, parseAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+  const initialSettings = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
   const initialState = readJsonFile(stateFile, parseAlertState, { ...EMPTY_ALERT_STATE });
   let settings: AlertSettings = initialSettings.value;
   let state: AlertState = initialState.value;
@@ -365,7 +371,7 @@ export function createAlertStore({
 
   const tryRecoverStorage = (): boolean => {
     if (settingsUnreadable) {
-      const retry = readJsonFile(settingsFile, parseAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+      const retry = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
       if (retry.ok) {
         settings = retry.value;
         settingsUnreadable = false;
@@ -397,7 +403,7 @@ export function createAlertStore({
       // override an opt-out or send duplicate alerts without a durable latch.
       if (!tryRecoverStorage()) return;
       const planRevision = settingsRevision;
-      const plan = planNotifications(observation, settings, state, atMs);
+      const plan = planNotifications(observation, settings, state, atMs, getLocale?.());
       if (!saveStateSafe(plan.nextState)) return;
       for (const item of plan.notifications) {
         if (stateDirty) break;

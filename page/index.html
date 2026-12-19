@@ -162,6 +162,20 @@
         display: grid;
         gap: 0.65rem;
       }
+      .timezone-group {
+        display: grid;
+        gap: 0.45rem;
+        padding-block-start: 0.5rem;
+        border-block-start: 1px solid color-mix(in srgb, var(--oc-fg, currentColor) 10%, transparent);
+      }
+      .timezone-controls {
+        display: grid;
+        gap: 0.45rem;
+      }
+      .timezone-select, .timezone-custom {
+        inline-size: 100%;
+        max-inline-size: 24rem;
+      }
       .actions-row {
         display: flex;
         flex-wrap: wrap;
@@ -193,8 +207,8 @@
         .odds-grid { grid-template-columns: minmax(0, 1fr); }
       }
       @media (pointer: coarse) {
-        button, input[type="number"] { min-block-size: 44px; }
-        input[type="number"] { font-size: max(16px, 1rem); }
+        button, input[type="number"], input[type="text"], select { min-block-size: 44px; }
+        input[type="number"], input[type="text"], select { font-size: max(16px, 1rem); }
       }
     </style>
   </head>
@@ -271,6 +285,17 @@
           <div id="notify-24h-slot"></div>
           <div id="notify-global-slot"></div>
           <div id="notify-banked-slot"></div>
+        </div>
+
+        <div class="timezone-group" aria-label="Display time zone">
+          <label for="timezone-select" class="oc-sdk-field-label">Display time zone</label>
+          <p class="muted">Used for Expected by and As of timestamps in Usage, this page, and reset notifications.</p>
+          <div class="timezone-controls">
+            <select id="timezone-select" class="oc-sdk-input timezone-select" aria-label="Display time zone"></select>
+            <input id="timezone-custom" class="oc-sdk-input timezone-custom" type="text" placeholder="IANA time zone (e.g. America/Los_Angeles)" autocomplete="off" spellcheck="false" hidden aria-label="Custom IANA time zone" />
+          </div>
+          <p id="timezone-preview" class="muted"></p>
+          <p id="timezone-error" class="field-error" role="alert" hidden></p>
         </div>
 
         <div class="actions-row">

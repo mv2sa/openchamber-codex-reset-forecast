@@ -172,7 +172,8 @@ describe('planNotifications', () => {
       announcement: { kind: 'global', deadlineMs: DEADLINE, replacesOdds: true },
       announcementKey: `global:${BASE_TIME}:${DEADLINE}`,
     });
-    const planGlobal = planNotifications(globalObs, DEFAULT_ALERT_SETTINGS, EMPTY_ALERT_STATE, BASE_TIME);
+    const utcSettings: AlertSettings = { ...DEFAULT_ALERT_SETTINGS, timeZone: 'UTC' };
+    const planGlobal = planNotifications(globalObs, utcSettings, EMPTY_ALERT_STATE, BASE_TIME);
     expect(planGlobal.notifications).toHaveLength(1);
     expect(planGlobal.notifications[0].request.tag).toBe(TAG_RESET_IMMINENT);
     expect(planGlobal.notifications[0].request.title).toBe('Global reset announced');

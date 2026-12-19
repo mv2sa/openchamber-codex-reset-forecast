@@ -303,6 +303,118 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
+// src/timezone.ts
+var AUTO_TIME_ZONE = "auto";
+var DEFAULT_TIME_ZONE = AUTO_TIME_ZONE;
+var MAX_TIME_ZONE_LENGTH = 64;
+var DEFAULT_FORMAT_LOCALE = "en";
+var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+var IANA_TIME_ZONE_RE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+var COMMON_TIME_ZONES = Object.freeze([
+  { value: "UTC", label: "UTC" },
+  { value: "America/Los_Angeles", label: "Pacific Time (America/Los_Angeles)" },
+  { value: "America/Denver", label: "Mountain Time (America/Denver)" },
+  { value: "America/Chicago", label: "Central Time (America/Chicago)" },
+  { value: "America/New_York", label: "Eastern Time (America/New_York)" },
+  { value: "America/Sao_Paulo", label: "Sao Paulo (America/Sao_Paulo)" },
+  { value: "Europe/London", label: "London (Europe/London)" },
+  { value: "Europe/Berlin", label: "Central Europe (Europe/Berlin)" },
+  { value: "Asia/Tokyo", label: "Tokyo (Asia/Tokyo)" },
+  { value: "Australia/Sydney", label: "Sydney (Australia/Sydney)" }
+]);
+function safeFormatLocale(locale) {
+  if (typeof locale !== "string")
+    return DEFAULT_FORMAT_LOCALE;
+  const trimmed = locale.trim();
+  if (!isOpenChamberLocale(trimmed))
+    return DEFAULT_FORMAT_LOCALE;
+  try {
+    const [canonical] = Intl.getCanonicalLocales(trimmed);
+    return canonical ?? DEFAULT_FORMAT_LOCALE;
+  } catch {
+    return DEFAULT_FORMAT_LOCALE;
+  }
+}
+function formatUtcTime(ms) {
+  const d = new Date(ms);
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
+}
+function isWellFormedIanaTimeZone(value) {
+  if (typeof value !== "string")
+    return false;
+  if (value.length === 0 || value.length > MAX_TIME_ZONE_LENGTH)
+    return false;
+  if (value !== value.trim())
+    return false;
+  return value === "UTC" || IANA_TIME_ZONE_RE.test(value);
+}
+function isWellFormedTimeZone(value) {
+  return value === AUTO_TIME_ZONE || isWellFormedIanaTimeZone(value);
+}
+function isValidIanaTimeZone(value) {
+  if (!isWellFormedIanaTimeZone(value))
+    return false;
+  if (value === "UTC")
+    return true;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function isValidTimeZone(value) {
+  if (value === AUTO_TIME_ZONE)
+    return true;
+  return isValidIanaTimeZone(value);
+}
+function getHostTimeZone() {
+  try {
+    const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (isValidIanaTimeZone(resolved))
+      return resolved;
+  } catch {}
+  return "UTC";
+}
+function resolveTimeZoneInfo(setting, hostTimeZone) {
+  if (!setting || setting === AUTO_TIME_ZONE) {
+    if (hostTimeZone !== undefined) {
+      if (isValidIanaTimeZone(hostTimeZone)) {
+        return { timeZone: hostTimeZone, fellBackToUtc: false, requested: hostTimeZone };
+      }
+      return { timeZone: "UTC", fellBackToUtc: true, requested: hostTimeZone };
+    }
+    const local = getHostTimeZone();
+    return { timeZone: local, fellBackToUtc: false, requested: local };
+  }
+  if (isValidIanaTimeZone(setting)) {
+    return { timeZone: setting, fellBackToUtc: false, requested: setting };
+  }
+  return { timeZone: "UTC", fellBackToUtc: true, requested: setting };
+}
+function resolveEffectiveTimeZone(setting, hostTimeZone) {
+  return resolveTimeZoneInfo(setting, hostTimeZone).timeZone;
+}
+function formatTimestamp(ms, options) {
+  const effectiveTz = resolveEffectiveTimeZone(options?.timeZone ?? "UTC", options?.hostTimeZone);
+  if (effectiveTz === "UTC" || effectiveTz === "Etc/UTC") {
+    return formatUtcTime(ms);
+  }
+  const safeLocale = safeFormatLocale(options?.locale);
+  try {
+    return new Intl.DateTimeFormat(safeLocale, {
+      timeZone: effectiveTz,
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short"
+    }).format(new Date(ms));
+  } catch {
+    return formatUtcTime(ms);
+  }
+}
+
 // src/forecast.ts
 var SOURCE_HOST = "codex-reset.com";
 var MAX_STALE_MS = 15 * 60000;
@@ -310,7 +422,6 @@ var MAX_FUTURE_MS = 5 * 60000;
 var MAX_CACHE_MS = 24 * 60 * 60000;
 var MAX_EPOCH_MS = 8640000000000000;
 var MAX_ID_LENGTH = 128;
-var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 var COMMITMENT_TYPES = new Set(["dated_commitment", "commitment"]);
 var isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -349,10 +460,7 @@ var parseIsoMs = (v) => {
   const day = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   return day.getUTCFullYear() === Number(m[1]) && day.getUTCMonth() + 1 === Number(m[2]) && day.getUTCDate() === Number(m[3]) ? ms : null;
 };
-var formatUtc = (ms) => {
-  const d = new Date(ms);
-  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
-};
+var formatUtc = formatUtcTime;
 var formatAge = (ageMs) => {
   const mins = Math.floor(Math.max(0, ageMs) / 60000);
   if (mins < 1)
@@ -554,7 +662,7 @@ function forecastObservation(payload, nowMs) {
   const parsed = parseForecast(payload, nowMs);
   return parsed.ok ? parsed.observation : null;
 }
-function renderSnapshot(snapshot, nowMs, stale, reason) {
+function renderSnapshot(snapshot, nowMs, stale, reason, formatOptions) {
   if (typeof nowMs !== "number" || !Number.isFinite(nowMs) || nowMs < 0 || nowMs > MAX_EPOCH_MS) {
     return unavailable(reason);
   }
@@ -569,6 +677,7 @@ function renderSnapshot(snapshot, nowMs, stale, reason) {
   const windows = {};
   if (isStale)
     windows.Stale = row(formatAge(ageMs));
+  const formatTime = (ms) => formatOptions?.timeZone ? formatTimestamp(ms, formatOptions) : formatUtc(ms);
   const { announcement, p24, p48, updatedAtMs } = snapshot;
   if (!announcement || !announcement.replacesOdds) {
     windows[isStale ? "24h forecast" : "Next 24h"] = row(`${p24}% chance`);
@@ -581,10 +690,10 @@ function renderSnapshot(snapshot, nowMs, stale, reason) {
     } else {
       windows[label] = row("Announced");
       if (announcement.deadlineMs !== null)
-        windows["Expected by"] = row(formatUtc(announcement.deadlineMs));
+        windows["Expected by"] = row(formatTime(announcement.deadlineMs));
     }
   }
-  windows["As of"] = row(formatUtc(updatedAtMs));
+  windows["As of"] = row(formatTime(updatedAtMs));
   addReasonRow(windows, reason);
   windows["Source"] = row(SOURCE_HOST);
   return { ok: true, configured: true, usage: { windows } };
@@ -602,9 +711,10 @@ var DEFAULT_ALERT_SETTINGS = Object.freeze({
   notify48h: true,
   notify24h: true,
   notifyGlobalReset: true,
-  notifyBankedGrant: true
+  notifyBankedGrant: true,
+  timeZone: DEFAULT_TIME_ZONE
 });
-var SETTINGS_KEYS = [
+var REQUIRED_SETTINGS_KEYS = [
   "enabled",
   "threshold",
   "notify48h",
@@ -612,22 +722,43 @@ var SETTINGS_KEYS = [
   "notifyGlobalReset",
   "notifyBankedGrant"
 ];
+var ALLOWED_SETTINGS_KEYS = new Set([
+  ...REQUIRED_SETTINGS_KEYS,
+  "timeZone"
+]);
 var isObj2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 function isValidThreshold(value) {
   return typeof value === "number" && Number.isInteger(value) && value >= MIN_THRESHOLD && value <= MAX_THRESHOLD;
 }
-function parseAlertSettings(raw) {
+function parseAlertSettingsWithMode(raw, mode) {
   if (!isObj2(raw))
     return null;
   const keys = Object.keys(raw);
-  if (keys.length !== SETTINGS_KEYS.length)
+  if (keys.some((key) => !ALLOWED_SETTINGS_KEYS.has(key)))
     return null;
-  for (const key of SETTINGS_KEYS) {
+  for (const key of REQUIRED_SETTINGS_KEYS) {
     if (!Object.hasOwn(raw, key))
       return null;
   }
   if (typeof raw.enabled !== "boolean" || !isValidThreshold(raw.threshold) || typeof raw.notify48h !== "boolean" || typeof raw.notify24h !== "boolean" || typeof raw.notifyGlobalReset !== "boolean" || typeof raw.notifyBankedGrant !== "boolean") {
     return null;
+  }
+  const hasTimeZone = Object.hasOwn(raw, "timeZone");
+  let timeZone = DEFAULT_TIME_ZONE;
+  if (hasTimeZone) {
+    if (mode === "strict") {
+      if (!isValidTimeZone(raw.timeZone))
+        return null;
+      timeZone = raw.timeZone;
+    } else if (mode === "wire") {
+      if (!isWellFormedTimeZone(raw.timeZone))
+        return null;
+      timeZone = raw.timeZone;
+    } else {
+      if (!isWellFormedTimeZone(raw.timeZone))
+        return null;
+      timeZone = isValidTimeZone(raw.timeZone) ? raw.timeZone : DEFAULT_TIME_ZONE;
+    }
   }
   return {
     enabled: raw.enabled,
@@ -635,8 +766,15 @@ function parseAlertSettings(raw) {
     notify48h: raw.notify48h,
     notify24h: raw.notify24h,
     notifyGlobalReset: raw.notifyGlobalReset,
-    notifyBankedGrant: raw.notifyBankedGrant
+    notifyBankedGrant: raw.notifyBankedGrant,
+    timeZone
   };
+}
+function parseAlertSettings(raw) {
+  return parseAlertSettingsWithMode(raw, "strict");
+}
+function parsePersistedAlertSettings(raw) {
+  return parseAlertSettingsWithMode(raw, "persisted");
 }
 
 // src/alerts.ts
@@ -710,7 +848,7 @@ function reconcileStateForSettingsChange(state, nextSettings, snapshot) {
   }
   return next;
 }
-function planNotifications(observation, settings, state, nowMs) {
+function planNotifications(observation, settings, state, nowMs, locale) {
   const { snapshot, lastResetAtMs, announcementKey } = observation;
   let next = { ...state };
   if (lastResetAtMs !== null) {
@@ -737,13 +875,14 @@ function planNotifications(observation, settings, state, nowMs) {
     return { nextState: next, notifications: [] };
   }
   const notifications = [];
-  const asOf = formatUtc(snapshot.updatedAtMs);
+  const formatTime = (ms) => formatTimestamp(ms, { timeZone: settings.timeZone, locale });
+  const asOf = formatTime(snapshot.updatedAtMs);
   const announcement = snapshot.announcement;
   const activeAnnouncement = announcement !== null && (announcement.deadlineMs === null || nowMs <= announcement.deadlineMs);
   if (activeAnnouncement && announcement.kind === "global") {
     const key = announcementKey ?? `global:${announcement.deadlineMs ?? "none"}`;
     if (settings.notifyGlobalReset && next.notifiedGlobalKey !== key) {
-      const body = announcement.deadlineMs !== null ? `Expected by ${formatUtc(announcement.deadlineMs)} · As of ${asOf} · codex-reset.com` : `As of ${asOf} · codex-reset.com`;
+      const body = announcement.deadlineMs !== null ? `Expected by ${formatTime(announcement.deadlineMs)} · As of ${asOf} · codex-reset.com` : `As of ${asOf} · codex-reset.com`;
       notifications.push({
         kind: "global",
         request: {
@@ -792,7 +931,7 @@ function planNotifications(observation, settings, state, nowMs) {
   if (activeAnnouncement && announcement.kind === "banked") {
     const key = announcementKey ?? `banked:${announcement.deadlineMs ?? "none"}`;
     if (settings.notifyBankedGrant && next.notifiedBankedKey !== key) {
-      const body = announcement.deadlineMs !== null ? `Expected by ${formatUtc(announcement.deadlineMs)} · Eligibility varies by account · codex-reset.com` : "Eligibility varies by account · codex-reset.com";
+      const body = announcement.deadlineMs !== null ? `Expected by ${formatTime(announcement.deadlineMs)} · Eligibility varies by account · codex-reset.com` : "Eligibility varies by account · codex-reset.com";
       notifications.push({
         kind: "banked",
         request: {
@@ -884,14 +1023,15 @@ function writeJsonFileAtomic(file, value) {
 function createAlertStore({
   dataDir,
   notify,
-  now = Date.now
+  now = Date.now,
+  getLocale
 }) {
   if (!isAbsolute(dataDir) || !statSync(dataDir).isDirectory()) {
     throw new Error("Service storage unavailable");
   }
   const settingsFile = join(dataDir, "alert-settings.json");
   const stateFile = join(dataDir, "alert-state.json");
-  const initialSettings = readJsonFile(settingsFile, parseAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+  const initialSettings = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
   const initialState = readJsonFile(stateFile, parseAlertState, { ...EMPTY_ALERT_STATE });
   let settings = initialSettings.value;
   let state = initialState.value;
@@ -919,7 +1059,7 @@ function createAlertStore({
   };
   const tryRecoverStorage = () => {
     if (settingsUnreadable) {
-      const retry = readJsonFile(settingsFile, parseAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
+      const retry = readJsonFile(settingsFile, parsePersistedAlertSettings, { ...DEFAULT_ALERT_SETTINGS });
       if (retry.ok) {
         settings = retry.value;
         settingsUnreadable = false;
@@ -953,7 +1093,7 @@ function createAlertStore({
       if (!tryRecoverStorage())
         return;
       const planRevision = settingsRevision;
-      const plan = planNotifications(observation, settings, state, atMs);
+      const plan = planNotifications(observation, settings, state, atMs, getLocale?.());
       if (!saveStateSafe(plan.nextState))
         return;
       for (const item of plan.notifications) {
@@ -1095,7 +1235,7 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { isAbsolute as isAbsolute2, join as join2 } from "node:path";
 var API = "https://codex-reset.com/api/forecast";
 var PROVIDER = "ext-codex-reset-forecast";
-var USER_AGENT = "openchamber-codex-reset-forecast/0.3.1 (+https://github.com/mv2sa)";
+var USER_AGENT = "openchamber-codex-reset-forecast/0.3.2 (+https://github.com/mv2sa)";
 var SCHEDULE_ID = "forecast-check";
 var MAX_BODY = 16384;
 var MAX_RESPONSE = 1e6;
@@ -1337,7 +1477,7 @@ function createService(token, dependencies) {
           send(res, 400, { error: "invalid request" });
           return;
         }
-        usage().then((data) => send(res, 200, { ok: true, data })).catch(() => send(res, 200, { ok: true, data: failure("Forecast unavailable") }));
+        usage(context).then((data) => send(res, 200, { ok: true, data })).catch(() => send(res, 200, { ok: true, data: failure("Forecast unavailable") }));
       });
       return;
     }
@@ -1374,7 +1514,7 @@ function createService(token, dependencies) {
         }
         const parsed = parseAlertSettings(json);
         if (!parsed) {
-          send(res, 400, { error: "Invalid alert settings. Threshold must be an integer between 1 and 100." });
+          send(res, 400, { error: "Invalid settings. Threshold must be 1 to 100 and timeZone must be auto, UTC, or a valid IANA time zone." });
           return;
         }
         saveSettings(parsed, context).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not save alert settings." }));
@@ -1415,13 +1555,15 @@ function createForecastController({
   fetch: fetch2,
   now = Date.now,
   fetchTimeoutMs,
-  onFreshForecast
+  onFreshForecast,
+  getFormatOptions
 }) {
   const file = join3(dataDir, "forecast-cache.json");
   let snapshot = null;
   let dirty = false;
   let lastReason = null;
   let lastFetchStale = false;
+  let lastMappedAt = 0;
   let pendingFresh = null;
   let pendingEval = Promise.resolve();
   try {
@@ -1503,8 +1645,9 @@ function createForecastController({
           pendingFresh = { observation: obs, atMs: at };
         }
         lastFetchStale = false;
+        lastMappedAt = at;
         lastReason = dirty ? "storage" : null;
-        return renderSnapshot(snapshot, at, false, dirty ? "storage" : undefined);
+        return renderSnapshot(snapshot, at, false, dirty ? "storage" : undefined, getFormatOptions?.());
       }
     });
     try {
@@ -1517,14 +1660,15 @@ function createForecastController({
     lastFetchStale = true;
     lastReason = "storage";
   }
-  const readUsage = async () => {
+  const readUsage = async (formatOptions) => {
+    const activeFormat = formatOptions ?? getFormatOptions?.();
     try {
       current();
       flush();
       if (!tracker) {
         lastFetchStale = true;
         lastReason = "storage";
-        return { ...renderSnapshot(current(), now(), true, "storage"), error: "Forecast storage unavailable" };
+        return { ...renderSnapshot(current(), now(), true, "storage", activeFormat), error: "Forecast storage unavailable" };
       }
       const result = await tracker();
       const fresh = pendingFresh;
@@ -1536,20 +1680,24 @@ function createForecastController({
           return;
         }));
       }
-      if (result.ok)
+      if (result.ok) {
+        if (formatOptions) {
+          return renderSnapshot(snapshot, lastMappedAt || now(), false, dirty ? "storage" : undefined, formatOptions);
+        }
         return result;
+      }
       lastFetchStale = true;
       if (result.error === "Forecast storage unavailable" || result.error === "Forecast retry time unknown") {
         const reason = result.error === "Forecast retry time unknown" ? "retry-unknown" : "storage";
         lastReason = reason;
-        return { ...renderSnapshot(current(), now(), true, reason), error: result.error };
+        return { ...renderSnapshot(current(), now(), true, reason, activeFormat), error: result.error };
       }
       lastReason = dirty ? "storage" : null;
-      return renderSnapshot(current(), now(), true, dirty ? "storage" : undefined);
+      return renderSnapshot(current(), now(), true, dirty ? "storage" : undefined, activeFormat);
     } catch {
       lastFetchStale = true;
       lastReason = "storage";
-      return { ...renderSnapshot(snapshot, now(), true, "storage"), error: "Forecast storage unavailable" };
+      return { ...renderSnapshot(snapshot, now(), true, "storage", activeFormat), error: "Forecast storage unavailable" };
     }
   };
   const getForecastView = (atMs = now()) => {
@@ -1650,7 +1798,8 @@ function toEmitPayload(state) {
       notify48h: state.settings.notify48h,
       notify24h: state.settings.notify24h,
       notifyGlobalReset: state.settings.notifyGlobalReset,
-      notifyBankedGrant: state.settings.notifyBankedGrant
+      notifyBankedGrant: state.settings.notifyBankedGrant,
+      timeZone: state.settings.timeZone
     },
     alertState: {
       latched48h: state.alertState.latched48h,
@@ -1661,6 +1810,9 @@ function toEmitPayload(state) {
   };
   if (state.locale !== undefined) {
     payload.locale = state.locale;
+  }
+  if (state.hostTimeZone !== undefined) {
+    payload.hostTimeZone = state.hostTimeZone;
   }
   if (state.revision !== undefined) {
     payload.revision = state.revision;
@@ -1679,6 +1831,7 @@ function createServiceRuntime({
   initialLocale
 }) {
   const generation = randomUUID4();
+  const hostTimeZone = getHostTimeZone();
   let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
   let savedLocaleSeq = 0;
   let localeRefresh = null;
@@ -1689,7 +1842,8 @@ function createServiceRuntime({
   const alertStore = createAlertStore({
     dataDir,
     notify: (request) => serviceHost.notify(request),
-    now
+    now,
+    getLocale: () => cachedLocale
   });
   let controller;
   const isStorageHealthy = () => {
@@ -1753,6 +1907,7 @@ function createServiceRuntime({
       settings: alertStore.getSettings(),
       alertState: alertStore.getStateSummary(),
       locale,
+      hostTimeZone,
       revision: stateRevision,
       generation
     };
@@ -1777,6 +1932,11 @@ function createServiceRuntime({
     fetch: fetch2,
     now,
     fetchTimeoutMs,
+    getFormatOptions: () => ({
+      timeZone: alertStore.getSettings().timeZone,
+      locale: cachedLocale,
+      hostTimeZone
+    }),
     onFreshForecast: async (observation, atMs) => {
       syncConfigHealth();
       if (!alertStore.isStorageHealthy())
@@ -1795,8 +1955,13 @@ function createServiceRuntime({
   });
   syncConfigHealth();
   refreshSavedLocale();
-  const readUsage = async () => {
-    const result = await controller.readUsage();
+  const readUsage = async (context) => {
+    const requestLocale = pickLocale(context?.locale);
+    const result = await controller.readUsage({
+      timeZone: alertStore.getSettings().timeZone,
+      locale: requestLocale,
+      hostTimeZone
+    });
     syncConfigHealth();
     return result;
   };
