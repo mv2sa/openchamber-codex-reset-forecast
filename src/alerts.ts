@@ -565,7 +565,7 @@ export function createAlertStore({
     try {
       const result = await notify({
         title: 'Test notification',
-        body: `Codex reset forecast alerts are active (threshold: ${settings.threshold}%). Data: codex-reset.com`,
+        body: `Codex reset forecast alerts are active (threshold: ${settings.threshold}%). Tap to open the Forecast page on OpenChamber 2.11.1+. Data: codex-reset.com`,
         tag: TAG_TEST,
         showWhenFocused: true,
       });

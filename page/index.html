@@ -52,6 +52,9 @@
         align-items: center;
         gap: 0.45rem;
       }
+      .alert-highlight-slot {
+        border-radius: var(--oc-radius, 0.55rem);
+      }
       .muted {
         color: var(--oc-muted, currentColor);
         font-size: 0.85rem;
@@ -227,6 +230,7 @@
         </div>
       </header>
 
+      <div id="alert-highlight-slot" class="alert-highlight-slot" role="status" aria-live="polite" hidden></div>
       <div id="banner-slot" hidden></div>
 
       <section class="card" aria-label="Current forecast">
