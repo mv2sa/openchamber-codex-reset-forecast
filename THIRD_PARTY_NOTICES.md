@@ -11,7 +11,7 @@ and [terms of use](https://codex-reset.com/terms). The native card is for
 personal viewing. Public displays require a clickable source link on the same
 surface, which plain-text Usage rows cannot provide.
 
-## @openchamber/sdk 2.10.2
+## @openchamber/sdk 2.11.0
 
 ```
 MIT License

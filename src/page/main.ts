@@ -13,16 +13,31 @@ import {
   type SwitchHandle,
 } from '@openchamber/sdk/ui';
 import {
-  DEFAULT_ALERT_SETTINGS,
   MAX_THRESHOLD,
   MIN_THRESHOLD,
-  isValidThreshold,
-  sameAlertSettings,
+  parseServiceStateResponse,
+  parseTestNotifyResponse,
   type AlertSettings,
-  type ServiceStateResponse,
-  type TestNotifyResponse,
 } from '../alerts-contract';
-import { formatAge, formatUtc } from '../forecast';
+import { formatUtc } from '../forecast';
+import {
+  DEFAULT_LOCALE,
+  formatPercent,
+  formatRelativeAge,
+  formatRelativeTime,
+  normalizeLocale,
+} from '../locale';
+import {
+  applyFetchedState,
+  applySavedState,
+  applyServiceEvent,
+  applyTestNotifyResult,
+  createInitialPageState,
+  isPageStateDirty,
+  parseThresholdText,
+  reconcilePendingRemote,
+  type PageState,
+} from './state';
 
 const SOURCE_URL = 'https://codex-reset.com/';
 const THRESHOLD_PRESETS = [60, 70, 80, 90] as const;
@@ -30,13 +45,6 @@ const DIRTY_REASON = 'Unsaved notification settings.';
 const MAX_STALE_MS = 15 * 60_000;
 const MAX_CACHE_MS = 24 * 60 * 60_000;
 const CLOCK_TICK_MS = 30_000;
-
-function parseThresholdText(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d{1,3}$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  return isValidThreshold(value) ? value : null;
-}
 
 function parseJson(raw: string): unknown {
   if (!raw) return null;
@@ -91,19 +99,15 @@ function mountApp() {
 
   const host = connectHost({ requestTimeoutMs: 20_000 });
 
-  let serviceState: ServiceStateResponse | null = null;
-  let stateReceivedAtMs = 0;
-  let settingsLoaded = false;
-  let settingsVersion = 0;
-  let savedSettings: AlertSettings = { ...DEFAULT_ALERT_SETTINGS };
-  let draft: AlertSettings = { ...DEFAULT_ALERT_SETTINGS };
-  let thresholdText = String(DEFAULT_ALERT_SETTINGS.threshold);
+  let pageState: PageState = createInitialPageState();
+  let currentLocale = DEFAULT_LOCALE;
+  let hostLocaleReceived = false;
   let loading = false;
   let saving = false;
   let testing = false;
-  let loadError: string | null = null;
   let testStatus: { tone: 'success' | 'warning' | 'error'; text: string } | null = null;
   let disposed = false;
+  let started = false;
   let lastReportedDirty = false;
 
   const statusBadge: BadgeHandle = mountBadge(statusBadgeSlot, { label: 'Loading', tone: 'neutral' });
@@ -116,12 +120,18 @@ function mountApp() {
   let announcementBanner: BannerHandle | null = null;
   let mutedBanner: BannerHandle | null = null;
 
-  const isDirty = (): boolean => {
-    if (!settingsLoaded) return false;
-    const parsedThreshold = parseThresholdText(thresholdText);
-    if (parsedThreshold === null || parsedThreshold !== savedSettings.threshold) return true;
-    return !sameAlertSettings({ ...draft, threshold: parsedThreshold }, savedSettings);
-  };
+  const isDirty = (): boolean => isPageStateDirty(pageState);
+
+  function setLocale(nextLocale: string | undefined, fromHost: boolean): boolean {
+    if (!nextLocale) return false;
+    if (!fromHost && hostLocaleReceived) return false;
+    const normalized = normalizeLocale(nextLocale, currentLocale);
+    if (fromHost) hostLocaleReceived = true;
+    if (normalized === currentLocale) return false;
+    currentLocale = normalized;
+    document.documentElement.lang = currentLocale;
+    return true;
+  }
 
   function syncPageDirty() {
     if (disposed) return;
@@ -156,9 +166,9 @@ function mountApp() {
   const enabledSwitch: SwitchHandle = mountSwitch(enabledSlot, {
     label: 'Enable reset notifications',
     description: 'Check Codex reset odds and send alerts when thresholds or announcements trigger.',
-    checked: draft.enabled,
+    checked: pageState.draft.enabled,
     onChange: (checked) => {
-      draft = { ...draft, enabled: checked };
+      pageState = { ...pageState, draft: { ...pageState.draft, enabled: checked } };
       renderSettings();
     },
   });
@@ -166,9 +176,9 @@ function mountApp() {
   const notify48hSwitch: SwitchHandle = mountSwitch(notify48hSlot, {
     label: '48-hour reset imminent',
     description: 'Alert when the Next 48h probability reaches your threshold.',
-    checked: draft.notify48h,
+    checked: pageState.draft.notify48h,
     onChange: (checked) => {
-      draft = { ...draft, notify48h: checked };
+      pageState = { ...pageState, draft: { ...pageState.draft, notify48h: checked } };
       renderSettings();
     },
   });
@@ -176,9 +186,9 @@ function mountApp() {
   const notify24hSwitch: SwitchHandle = mountSwitch(notify24hSlot, {
     label: '24-hour reset imminent',
     description: 'Escalate when the Next 24h probability reaches your threshold (replaces any earlier 48h alert).',
-    checked: draft.notify24h,
+    checked: pageState.draft.notify24h,
     onChange: (checked) => {
-      draft = { ...draft, notify24h: checked };
+      pageState = { ...pageState, draft: { ...pageState.draft, notify24h: checked } };
       renderSettings();
     },
   });
@@ -186,9 +196,9 @@ function mountApp() {
   const notifyGlobalSwitch: SwitchHandle = mountSwitch(notifyGlobalSlot, {
     label: 'Global reset announcements',
     description: 'Alert when an official global reset commitment is announced.',
-    checked: draft.notifyGlobalReset,
+    checked: pageState.draft.notifyGlobalReset,
     onChange: (checked) => {
-      draft = { ...draft, notifyGlobalReset: checked };
+      pageState = { ...pageState, draft: { ...pageState.draft, notifyGlobalReset: checked } };
       renderSettings();
     },
   });
@@ -196,9 +206,9 @@ function mountApp() {
   const notifyBankedSwitch: SwitchHandle = mountSwitch(notifyBankedSlot, {
     label: 'Banked grant announcements',
     description: 'Alert when a banked reset grant is announced (separate notification tag).',
-    checked: draft.notifyBankedGrant,
+    checked: pageState.draft.notifyBankedGrant,
     onChange: (checked) => {
-      draft = { ...draft, notifyBankedGrant: checked };
+      pageState = { ...pageState, draft: { ...pageState.draft, notifyBankedGrant: checked } };
       renderSettings();
     },
   });
@@ -207,12 +217,15 @@ function mountApp() {
     const slot = document.createElement('span');
     presetRow.append(slot);
     const handle = mountButton(slot, {
-      label: `${value}%`,
+      label: formatPercent(value, currentLocale),
       variant: 'outline',
       size: 'xs',
       onClick: () => {
-        draft = { ...draft, threshold: value };
-        thresholdText = String(value);
+        pageState = {
+          ...pageState,
+          draft: { ...pageState.draft, threshold: value },
+          thresholdText: String(value),
+        };
         renderSettings();
       },
     });
@@ -232,8 +245,11 @@ function mountApp() {
     variant: 'ghost',
     size: 'sm',
     onClick: () => {
-      draft = { ...savedSettings };
-      thresholdText = String(savedSettings.threshold);
+      pageState = {
+        ...pageState,
+        draft: { ...pageState.savedSettings },
+        thresholdText: String(pageState.savedSettings.threshold),
+      };
       renderSettings();
     },
   });
@@ -248,17 +264,22 @@ function mountApp() {
   const onSliderInput = () => {
     const parsed = parseThresholdText(thresholdSlider.value);
     if (parsed !== null) {
-      draft = { ...draft, threshold: parsed };
-      thresholdText = String(parsed);
+      pageState = {
+        ...pageState,
+        draft: { ...pageState.draft, threshold: parsed },
+        thresholdText: String(parsed),
+      };
       renderSettings();
     }
   };
   const onNumberInput = () => {
-    thresholdText = thresholdInput.value;
+    const thresholdText = thresholdInput.value;
     const parsed = parseThresholdText(thresholdText);
-    if (parsed !== null) {
-      draft = { ...draft, threshold: parsed };
-    }
+    pageState = {
+      ...pageState,
+      thresholdText,
+      draft: parsed !== null ? { ...pageState.draft, threshold: parsed } : pageState.draft,
+    };
     renderSettings();
   };
   const onSourceClick = () => {
@@ -272,7 +293,6 @@ function mountApp() {
   async function fetchState(refresh: boolean): Promise<void> {
     if (disposed || loading) return;
     loading = true;
-    const fetchSettingsVersion = settingsVersion;
     renderHeader();
     try {
       const response = await host.serviceRequest({
@@ -280,30 +300,22 @@ function mountApp() {
         path: refresh ? '/refresh' : '/state',
         ...(refresh ? { body: '{}' } : {}),
       });
-      const parsed = parseJson(response.body) as ServiceStateResponse | { error?: string } | null;
-      if (response.status < 200 || response.status >= 300 || !parsed || !('forecast' in parsed)) {
-        loadError = parsed && 'error' in parsed && typeof parsed.error === 'string'
-          ? parsed.error
+      const raw = parseJson(response.body);
+      const parsed = response.status >= 200 && response.status < 300 ? parseServiceStateResponse(raw) : null;
+      if (!parsed) {
+        const message = raw && typeof raw === 'object' && 'error' in raw && typeof raw.error === 'string'
+          ? raw.error
           : 'Could not read forecast state.';
+        pageState = { ...pageState, loadError: message };
       } else {
-        const staleSettings = fetchSettingsVersion !== settingsVersion;
-        stateReceivedAtMs = Date.now();
-        if (staleSettings && serviceState) {
-          serviceState = { ...serviceState, forecast: parsed.forecast };
-        } else {
-          const wasDirty = settingsLoaded && isDirty();
-          serviceState = parsed;
-          savedSettings = { ...parsed.settings };
-          settingsLoaded = true;
-          if (!wasDirty) {
-            draft = { ...parsed.settings };
-            thresholdText = String(parsed.settings.threshold);
-          }
-        }
-        loadError = null;
+        pageState = applyFetchedState(pageState, parsed, Date.now(), saving);
+        setLocale(parsed.locale, false);
       }
     } catch (error) {
-      loadError = error instanceof Error ? error.message : 'Forecast service is unavailable.';
+      pageState = {
+        ...pageState,
+        loadError: error instanceof Error ? error.message : 'Forecast service is unavailable.',
+      };
     } finally {
       loading = false;
       if (!disposed) render();
@@ -311,40 +323,45 @@ function mountApp() {
   }
 
   async function saveSettings(): Promise<void> {
-    if (!settingsLoaded) return;
-    const parsedThreshold = parseThresholdText(thresholdText);
+    if (!pageState.settingsLoaded) return;
+    const parsedThreshold = parseThresholdText(pageState.thresholdText);
     if (saving || parsedThreshold === null || !isDirty()) return;
-    const payload: AlertSettings = { ...draft, threshold: parsedThreshold };
+    const payload: AlertSettings = { ...pageState.draft, threshold: parsedThreshold };
     saving = true;
     renderSettings();
+    let toastRequest: { kind: 'success' | 'error'; message: string } | null = null;
     try {
       const response = await host.serviceRequest({
         method: 'PUT',
         path: '/settings',
         body: JSON.stringify(payload),
       });
-      const parsed = parseJson(response.body) as ServiceStateResponse | { error?: string } | null;
-      if (response.status < 200 || response.status >= 300 || !parsed || !('settings' in parsed)) {
-        const message = parsed && 'error' in parsed && typeof parsed.error === 'string'
-          ? parsed.error
+      const raw = parseJson(response.body);
+      const parsed = response.status >= 200 && response.status < 300 ? parseServiceStateResponse(raw) : null;
+      if (!parsed) {
+        const message = raw && typeof raw === 'object' && 'error' in raw && typeof raw.error === 'string'
+          ? raw.error
           : 'Could not save notification settings.';
-        await host.toast({ kind: 'error', message }).catch(() => undefined);
-        return;
+        pageState = reconcilePendingRemote(pageState);
+        toastRequest = { kind: 'error', message };
+      } else {
+        pageState = applySavedState(pageState, parsed, Date.now());
+        setLocale(pageState.serviceState?.locale, false);
+        toastRequest = {
+          kind: 'success',
+          message: `Saved notification settings (threshold: ${formatPercent(parsed.settings.threshold, currentLocale)}).`,
+        };
       }
-      settingsVersion += 1;
-      stateReceivedAtMs = Date.now();
-      serviceState = parsed;
-      savedSettings = { ...parsed.settings };
-      settingsLoaded = true;
-      draft = { ...parsed.settings };
-      thresholdText = String(parsed.settings.threshold);
-      await host.toast({ kind: 'success', message: `Saved notification settings (threshold: ${savedSettings.threshold}%).` }).catch(() => undefined);
     } catch (error) {
+      pageState = reconcilePendingRemote(pageState);
       const message = error instanceof Error ? error.message : 'Could not save notification settings.';
-      await host.toast({ kind: 'error', message }).catch(() => undefined);
+      toastRequest = { kind: 'error', message };
     } finally {
       saving = false;
       if (!disposed) render();
+    }
+    if (toastRequest && !disposed) {
+      await host.toast(toastRequest).catch(() => undefined);
     }
   }
 
@@ -359,16 +376,15 @@ function mountApp() {
         path: '/test-notify',
         body: '{}',
       });
-      const parsed = parseJson(response.body) as TestNotifyResponse | { error?: string } | null;
-      if (response.status < 200 || response.status >= 300 || !parsed || !('delivered' in parsed)) {
-        const text = parsed && 'error' in parsed && typeof parsed.error === 'string'
-          ? parsed.error
+      const raw = parseJson(response.body);
+      const parsed = response.status >= 200 && response.status < 300 ? parseTestNotifyResponse(raw) : null;
+      if (!parsed) {
+        const text = raw && typeof raw === 'object' && 'error' in raw && typeof raw.error === 'string'
+          ? raw.error
           : 'Could not send test notification.';
         testStatus = { tone: 'error', text };
       } else {
-        if (serviceState) {
-          serviceState = { ...serviceState, alertState: parsed.alertState };
-        }
+        pageState = applyTestNotifyResult(pageState, parsed, saving);
         if (parsed.delivered) {
           testStatus = { tone: 'success', text: 'Test notification sent through OpenChamber.' };
         } else if (parsed.reason === 'extension-disabled') {
@@ -392,9 +408,9 @@ function mountApp() {
   }
 
   function liveForecastView() {
-    const view = serviceState?.forecast;
+    const view = pageState.serviceState?.forecast;
     if (!view) return null;
-    const elapsed = stateReceivedAtMs > 0 ? Math.max(0, Date.now() - stateReceivedAtMs) : 0;
+    const elapsed = pageState.stateReceivedAtMs > 0 ? Math.max(0, Date.now() - pageState.stateReceivedAtMs) : 0;
     const nowMs = view.nowMs + elapsed;
     if (!view.snapshot || view.expired) {
       return { ...view, snapshot: null, stale: true, expired: true, ageMs: null, nowMs };
@@ -421,7 +437,7 @@ function mountApp() {
       statusBadge.update({ label: 'Unavailable', tone: 'warning' });
       asOfText.textContent = 'No current forecast';
     } else if (view.stale) {
-      statusBadge.update({ label: `Stale (${formatAge(view.ageMs ?? 0)})`, tone: 'warning' });
+      statusBadge.update({ label: `Stale (${formatRelativeAge(view.ageMs ?? 0, currentLocale)})`, tone: 'warning' });
       asOfText.textContent = `As of ${formatUtc(view.snapshot.updatedAtMs)}`;
     } else {
       statusBadge.update({ label: 'Live', tone: 'success' });
@@ -446,7 +462,7 @@ function mountApp() {
       announcementBanner = setBanner(announcementSlot, announcementBanner, null);
       unavailableNote.hidden = false;
       forecastDetail.textContent = view?.reason === 'retry-unknown'
-        ? 'Retry time unknown — reinstall the extension after any rate limit passes.'
+        ? 'Retry time unknown: reinstall the extension after any rate limit passes.'
         : view?.reason === 'storage'
           ? 'Extension storage unavailable.'
           : '';
@@ -483,35 +499,53 @@ function mountApp() {
     const showOdds = !announcement || !announcement.replacesOdds;
     oddsGrid.hidden = !showOdds;
     if (showOdds) {
-      const threshold = savedSettings.threshold;
+      const threshold = pageState.savedSettings.threshold;
       const text24 = view!.stale ? '24h forecast' : 'Next 24h';
       const text48 = view!.stale ? '48h forecast' : 'Next 48h';
       label24h.textContent = text24;
       label48h.textContent = text48;
-      value24h.textContent = `${p24}%`;
-      value48h.textContent = `${p48}%`;
+      value24h.textContent = formatPercent(p24, currentLocale);
+      value48h.textContent = formatPercent(p48, currentLocale);
       progress24h.update({ value: p24, tone: p24 >= threshold ? 'warning' : 'info', label: `${text24} reset probability` });
       progress48h.update({ value: p48, tone: p48 >= threshold ? 'warning' : 'info', label: `${text48} reset probability` });
     }
 
     const details: string[] = [];
-    if (view!.stale && view!.ageMs !== null) details.push(`Stale · ${formatAge(view!.ageMs)}`);
+    if (view!.stale && view!.ageMs !== null) details.push(`Stale · ${formatRelativeAge(view!.ageMs, currentLocale)}`);
     if (view!.reason === 'retry-unknown') details.push('Retry time unknown');
     else if (view!.reason === 'storage') details.push('Storage unavailable');
     forecastDetail.textContent = details.join(' · ');
   }
 
+  function renderTestFeedback() {
+    if (testStatus) {
+      testFeedback.hidden = false;
+      testFeedback.dataset.tone = testStatus.tone;
+      testFeedback.textContent = testStatus.text;
+    } else if (pageState.serviceState?.alertState.lastNotifiedAtMs !== null
+      && pageState.serviceState?.alertState.lastNotifiedAtMs !== undefined) {
+      const lastMs = pageState.serviceState.alertState.lastNotifiedAtMs;
+      const nowMs = liveForecastView()?.nowMs ?? Date.now();
+      testFeedback.hidden = false;
+      testFeedback.dataset.tone = '';
+      testFeedback.textContent = `Last alert delivered: ${formatRelativeTime(lastMs, nowMs, currentLocale)} (${formatUtc(lastMs)})`;
+    } else {
+      testFeedback.hidden = true;
+      testFeedback.textContent = '';
+    }
+  }
+
   function renderSettings() {
-    const parsedThreshold = parseThresholdText(thresholdText);
+    const parsedThreshold = parseThresholdText(pageState.thresholdText);
     const valid = parsedThreshold !== null;
     const dirty = isDirty();
-    const formUnavailable = !settingsLoaded || saving;
-    const controlsDisabled = formUnavailable || !draft.enabled;
+    const formUnavailable = !pageState.settingsLoaded || saving;
+    const controlsDisabled = formUnavailable || !pageState.draft.enabled;
 
     settingsCard.dataset.dirty = String(dirty);
     dirtyBadgeSlot.hidden = !dirty;
 
-    const muted = serviceState?.alertState.lastDeliveryStatus === 'muted';
+    const muted = pageState.serviceState?.alertState.lastDeliveryStatus === 'muted';
     mutedBanner = setBanner(
       mutedBannerSlot,
       mutedBanner,
@@ -524,18 +558,19 @@ function mountApp() {
         : null,
     );
 
-    enabledSwitch.update({ checked: draft.enabled, disabled: formUnavailable });
+    enabledSwitch.update({ checked: pageState.draft.enabled, disabled: formUnavailable });
     thresholdSlider.disabled = controlsDisabled;
     thresholdInput.disabled = controlsDisabled;
     if (valid && thresholdSlider.value !== String(parsedThreshold)) {
       thresholdSlider.value = String(parsedThreshold);
     }
-    if (thresholdInput.value !== thresholdText) {
-      thresholdInput.value = thresholdText;
+    if (thresholdInput.value !== pageState.thresholdText) {
+      thresholdInput.value = pageState.thresholdText;
     }
 
     for (const preset of presetButtons) {
       preset.handle.update({
+        label: formatPercent(preset.value, currentLocale),
         variant: valid && parsedThreshold === preset.value ? 'default' : 'outline',
         disabled: controlsDisabled,
       });
@@ -544,10 +579,10 @@ function mountApp() {
     thresholdError.hidden = valid;
     thresholdError.textContent = valid ? '' : `Enter a whole number from ${MIN_THRESHOLD} to ${MAX_THRESHOLD}.`;
 
-    notify48hSwitch.update({ checked: draft.notify48h, disabled: controlsDisabled });
-    notify24hSwitch.update({ checked: draft.notify24h, disabled: controlsDisabled });
-    notifyGlobalSwitch.update({ checked: draft.notifyGlobalReset, disabled: controlsDisabled });
-    notifyBankedSwitch.update({ checked: draft.notifyBankedGrant, disabled: controlsDisabled });
+    notify48hSwitch.update({ checked: pageState.draft.notify48h, disabled: controlsDisabled });
+    notify24hSwitch.update({ checked: pageState.draft.notify24h, disabled: controlsDisabled });
+    notifyGlobalSwitch.update({ checked: pageState.draft.notifyGlobalReset, disabled: controlsDisabled });
+    notifyBankedSwitch.update({ checked: pageState.draft.notifyBankedGrant, disabled: controlsDisabled });
 
     saveBtn.update({
       label: saving ? 'Saving…' : 'Save settings',
@@ -562,19 +597,7 @@ function mountApp() {
       loading: testing,
     });
 
-    if (testStatus) {
-      testFeedback.hidden = false;
-      testFeedback.dataset.tone = testStatus.tone;
-      testFeedback.textContent = testStatus.text;
-    } else if (serviceState?.alertState.lastNotifiedAtMs) {
-      testFeedback.hidden = false;
-      testFeedback.dataset.tone = '';
-      testFeedback.textContent = `Last alert delivered: ${formatUtc(serviceState.alertState.lastNotifiedAtMs)}`;
-    } else {
-      testFeedback.hidden = true;
-      testFeedback.textContent = '';
-    }
-
+    renderTestFeedback();
     syncPageDirty();
   }
 
@@ -583,26 +606,51 @@ function mountApp() {
     banner = setBanner(
       bannerSlot,
       banner,
-      loadError ? { tone: 'error', title: 'Could not reach forecast service', body: loadError } : null,
+      pageState.loadError ? { tone: 'error', title: 'Could not reach forecast service', body: pageState.loadError } : null,
     );
     renderForecast();
     renderSettings();
   }
 
-  let started = false;
+  const unLocale = host.onLocale?.((locale) => {
+    if (setLocale(locale, true) && started && !disposed) {
+      render();
+    }
+  }) ?? (() => undefined);
+
   const unready = host.onReady((context) => {
     applyHostReady(context, document.documentElement);
+    const localeChanged = setLocale(context.locale, true);
     if (!started) {
       started = true;
       render();
       void fetchState(false);
+    } else if (localeChanged && !disposed) {
+      render();
     }
   });
 
+  const unServiceEvent = host.onServiceEvent((event) => {
+    if (disposed) return;
+    const prevLastNotified = pageState.serviceState?.alertState.lastNotifiedAtMs ?? null;
+    const prevDeliveryStatus = pageState.serviceState?.alertState.lastDeliveryStatus ?? null;
+    const result = applyServiceEvent(pageState, event, Date.now(), saving);
+    if (!result.applied) return;
+    pageState = result.state;
+    setLocale(pageState.serviceState?.locale, false);
+    const nextLastNotified = pageState.serviceState?.alertState.lastNotifiedAtMs ?? null;
+    const nextDeliveryStatus = pageState.serviceState?.alertState.lastDeliveryStatus ?? null;
+    if (!testing && (nextLastNotified !== prevLastNotified || nextDeliveryStatus !== prevDeliveryStatus)) {
+      testStatus = null;
+    }
+    if (started) render();
+  });
+
   const onClockTick = () => {
-    if (disposed || !serviceState || document.hidden) return;
+    if (disposed || !pageState.serviceState || document.hidden) return;
     renderHeader();
     renderForecast();
+    renderTestFeedback();
   };
   const clockTimer = setInterval(onClockTick, CLOCK_TICK_MS);
   const onVisibilityChange = () => {
@@ -621,6 +669,8 @@ function mountApp() {
     thresholdInput.removeEventListener('input', onNumberInput);
     sourceLink.removeEventListener('click', onSourceClick);
     unready();
+    unLocale();
+    unServiceEvent();
     statusBadge.dispose();
     announcementBadge.dispose();
     dirtyBadge.dispose();

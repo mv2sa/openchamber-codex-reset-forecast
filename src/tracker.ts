@@ -3,7 +3,9 @@ import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'n
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import {
+  OPENCHAMBER_LOCALE_HEADER,
   SERVICE_SCHEDULE_PATH,
+  isOpenChamberLocale,
   readQuotaProviderRequest,
   readServiceScheduleRequest,
   type QuotaProviderUsageData,
@@ -18,12 +20,16 @@ import {
 
 const API = 'https://codex-reset.com/api/forecast';
 const PROVIDER = 'ext-codex-reset-forecast';
-const USER_AGENT = 'openchamber-codex-reset-forecast/0.3.0 (+https://github.com/mv2sa)';
+const USER_AGENT = 'openchamber-codex-reset-forecast/0.3.1 (+https://github.com/mv2sa)';
 const SCHEDULE_ID = 'forecast-check';
 const MAX_BODY = 16_384;
 const MAX_RESPONSE = 1_000_000;
 const INTERVAL = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+
+export type ServiceRequestContext = {
+  locale: string | null;
+};
 
 type Mapper = (payload: unknown, nowMs: number, freshFetch: boolean) => QuotaProviderUsageData;
 type Dependencies = {
@@ -34,11 +40,11 @@ type Dependencies = {
   fetchTimeoutMs?: number;
 };
 type ExtraServiceHandlers = {
-  runSchedule?: (request: ServiceScheduleRequest) => Promise<{ ok: true; skipped?: string }>;
-  readState?: () => Promise<ServiceStateResponse>;
-  saveSettings?: (settings: AlertSettings) => Promise<ServiceStateResponse>;
-  refreshState?: () => Promise<ServiceStateResponse>;
-  testNotify?: () => Promise<TestNotifyResponse>;
+  runSchedule?: (request: ServiceScheduleRequest, context?: ServiceRequestContext) => Promise<{ ok: true; skipped?: string }>;
+  readState?: (context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
+  saveSettings?: (settings: AlertSettings, context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
+  refreshState?: (context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
+  testNotify?: (context?: ServiceRequestContext) => Promise<TestNotifyResponse>;
 };
 type ServiceDependencies = (Dependencies | { readUsage: () => Promise<QuotaProviderUsageData> }) & ExtraServiceHandlers;
 
@@ -211,6 +217,14 @@ function readBoundedBody(
   req.on('error', () => { if (!res.headersSent) send(res, 400, { error: 'invalid request' }); });
 }
 
+function readRequestLocale(req: http.IncomingMessage): string | null {
+  const raw = req.headers[OPENCHAMBER_LOCALE_HEADER];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return isOpenChamberLocale(trimmed) ? trimmed : null;
+}
+
 export function createService(token: string, dependencies: ServiceDependencies): http.Server {
   if (!token) throw new Error('Service configuration unavailable');
   const usage = 'readUsage' in dependencies ? dependencies.readUsage : createTracker(dependencies);
@@ -225,6 +239,7 @@ export function createService(token: string, dependencies: ServiceDependencies):
     if (pathname === '/health' && req.method === 'GET') {
       send(res, 200, { ok: true }); return;
     }
+    const context: ServiceRequestContext = { locale: readRequestLocale(req) };
     if (pathname === '/quota' && req.method === 'POST') {
       readBoundedBody(req, res, (raw) => {
         let parsed: ReturnType<typeof readQuotaProviderRequest>;
@@ -247,14 +262,14 @@ export function createService(token: string, dependencies: ServiceDependencies):
         if (!parsed || parsed.id !== SCHEDULE_ID) {
           send(res, 400, { error: 'invalid schedule request' }); return;
         }
-        void runSchedule(parsed)
+        void runSchedule(parsed, context)
           .then((result) => send(res, 200, result))
           .catch(() => send(res, 200, { ok: true }));
       });
       return;
     }
     if (pathname === '/state' && req.method === 'GET' && dependencies.readState) {
-      void dependencies.readState()
+      void dependencies.readState(context)
         .then((data) => send(res, 200, data))
         .catch(() => send(res, 500, { error: 'Could not read forecast state.' }));
       return;
@@ -270,7 +285,7 @@ export function createService(token: string, dependencies: ServiceDependencies):
           send(res, 400, { error: 'Invalid alert settings. Threshold must be an integer between 1 and 100.' });
           return;
         }
-        void saveSettings(parsed)
+        void saveSettings(parsed, context)
           .then((data) => send(res, 200, data))
           .catch(() => send(res, 500, { error: 'Could not save alert settings.' }));
       });
@@ -279,7 +294,7 @@ export function createService(token: string, dependencies: ServiceDependencies):
     if (pathname === '/refresh' && req.method === 'POST' && dependencies.refreshState) {
       const refreshState = dependencies.refreshState;
       readBoundedBody(req, res, () => {
-        void refreshState()
+        void refreshState(context)
           .then((data) => send(res, 200, data))
           .catch(() => send(res, 500, { error: 'Could not refresh forecast.' }));
       });
@@ -288,7 +303,7 @@ export function createService(token: string, dependencies: ServiceDependencies):
     if (pathname === '/test-notify' && req.method === 'POST' && dependencies.testNotify) {
       const testNotify = dependencies.testNotify;
       readBoundedBody(req, res, () => {
-        void testNotify()
+        void testNotify(context)
           .then((data) => send(res, 200, data))
           .catch(() => send(res, 500, { error: 'Could not send test notification.' }));
       });

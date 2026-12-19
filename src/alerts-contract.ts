@@ -1,9 +1,13 @@
-import type { ForecastSnapshot } from './forecast';
+import { isOpenChamberLocale } from '@openchamber/sdk';
+import { isValidSnapshot, type ForecastSnapshot } from './forecast';
 
 export const DEFAULT_THRESHOLD = 80;
 export const MIN_THRESHOLD = 1;
 export const MAX_THRESHOLD = 100;
 export const HYSTERESIS_POINTS = 10;
+export const FORECAST_UPDATED_TOPIC = 'forecast-updated';
+
+const MAX_EPOCH_MS = 8_640_000_000_000_000;
 
 export type AlertSettings = {
   enabled: boolean;
@@ -45,6 +49,9 @@ export type ServiceStateResponse = {
   forecast: ForecastStateView;
   settings: AlertSettings;
   alertState: AlertStateSummary;
+  locale?: string;
+  revision?: number;
+  generation?: string;
 };
 
 export type TestNotifyResponse = {
@@ -52,6 +59,8 @@ export type TestNotifyResponse = {
   reason?: 'extension-disabled';
   error?: string;
   alertState: AlertStateSummary;
+  revision?: number;
+  generation?: string;
 };
 
 const SETTINGS_KEYS = [
@@ -64,6 +73,36 @@ const SETTINGS_KEYS = [
 ] as const;
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isEpochMs = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS;
+const isRevision = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+const isGeneration = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length <= 64;
+const isNonNegFinite = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const isDeliveryStatus = (v: unknown): v is AlertDeliveryStatus =>
+  v === null || v === 'delivered' || v === 'muted' || v === 'error';
+const isReason = (v: unknown): v is ForecastStateView['reason'] =>
+  v === null || v === 'retry-unknown' || v === 'storage';
+
+function parseAlertStateSummary(raw: unknown): AlertStateSummary | null {
+  if (!isObj(raw)) return null;
+  if (
+    typeof raw.latched48h !== 'boolean'
+    || typeof raw.latched24h !== 'boolean'
+    || (raw.lastNotifiedAtMs !== null && !isEpochMs(raw.lastNotifiedAtMs))
+    || !isDeliveryStatus(raw.lastDeliveryStatus)
+  ) {
+    return null;
+  }
+  return {
+    latched48h: raw.latched48h,
+    latched24h: raw.latched24h,
+    lastNotifiedAtMs: raw.lastNotifiedAtMs,
+    lastDeliveryStatus: raw.lastDeliveryStatus,
+  };
+}
 
 export function isValidThreshold(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= MIN_THRESHOLD && value <= MAX_THRESHOLD;
@@ -93,6 +132,68 @@ export function parseAlertSettings(raw: unknown): AlertSettings | null {
     notify24h: raw.notify24h,
     notifyGlobalReset: raw.notifyGlobalReset,
     notifyBankedGrant: raw.notifyBankedGrant,
+  };
+}
+
+export function parseServiceStateResponse(raw: unknown): ServiceStateResponse | null {
+  if (!isObj(raw)) return null;
+  const settings = parseAlertSettings(raw.settings);
+  if (!settings) return null;
+
+  if (!isObj(raw.forecast)) return null;
+  const f = raw.forecast;
+  const snapshot = f.snapshot === null ? null : isValidSnapshot(f.snapshot) ? f.snapshot : undefined;
+  if (
+    snapshot === undefined
+    || typeof f.stale !== 'boolean'
+    || typeof f.expired !== 'boolean'
+    || (f.ageMs !== null && !isNonNegFinite(f.ageMs))
+    || !isReason(f.reason)
+    || !isEpochMs(f.nowMs)
+  ) {
+    return null;
+  }
+
+  const alertState = parseAlertStateSummary(raw.alertState);
+  if (!alertState) return null;
+
+  if (raw.revision !== undefined && !isRevision(raw.revision)) return null;
+  if (raw.generation !== undefined && !isGeneration(raw.generation)) return null;
+  const locale = typeof raw.locale === 'string' && isOpenChamberLocale(raw.locale) ? raw.locale : undefined;
+
+  return {
+    forecast: {
+      snapshot,
+      stale: f.stale,
+      expired: f.expired,
+      ageMs: f.ageMs,
+      reason: f.reason,
+      nowMs: f.nowMs,
+    },
+    settings,
+    alertState,
+    ...(locale ? { locale } : {}),
+    ...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+    ...(raw.generation !== undefined ? { generation: raw.generation } : {}),
+  };
+}
+
+export function parseTestNotifyResponse(raw: unknown): TestNotifyResponse | null {
+  if (!isObj(raw)) return null;
+  if (typeof raw.delivered !== 'boolean') return null;
+  const alertState = parseAlertStateSummary(raw.alertState);
+  if (!alertState) return null;
+  if (raw.reason !== undefined && raw.reason !== 'extension-disabled') return null;
+  if (raw.error !== undefined && typeof raw.error !== 'string') return null;
+  if (raw.revision !== undefined && !isRevision(raw.revision)) return null;
+  if (raw.generation !== undefined && !isGeneration(raw.generation)) return null;
+  return {
+    delivered: raw.delivered,
+    ...(raw.reason !== undefined ? { reason: raw.reason } : {}),
+    ...(raw.error !== undefined ? { error: raw.error } : {}),
+    alertState,
+    ...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+    ...(raw.generation !== undefined ? { generation: raw.generation } : {}),
   };
 }
 
