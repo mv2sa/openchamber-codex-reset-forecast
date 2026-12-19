@@ -77,6 +77,17 @@ var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
 // node_modules/@openchamber/sdk/dist/service-host.js
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
+var OPENCHAMBER_LOCALE_ENV = "OPENCHAMBER_LOCALE";
+var OPENCHAMBER_LOCALE_HEADER = "x-openchamber-locale";
+var OPENCHAMBER_LOCALE_MAX = 32;
+var isLanguageTag = (value) => {
+  try {
+    return Intl.getCanonicalLocales(value).length === 1;
+  } catch {
+    return false;
+  }
+};
+var isOpenChamberLocale = (value) => String(value) === value && value.length <= OPENCHAMBER_LOCALE_MAX && isLanguageTag(value);
 var SERVICE_HOST_TIMEOUT_MS = 30000;
 var SERVICE_SCHEDULE_PATH = "/schedule";
 var SERVICE_SCHEDULE_WIRE_VERSION = 1;
@@ -289,54 +300,6 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
-// src/alerts-contract.ts
-var DEFAULT_THRESHOLD = 80;
-var MIN_THRESHOLD = 1;
-var MAX_THRESHOLD = 100;
-var HYSTERESIS_POINTS = 10;
-var DEFAULT_ALERT_SETTINGS = Object.freeze({
-  enabled: true,
-  threshold: DEFAULT_THRESHOLD,
-  notify48h: true,
-  notify24h: true,
-  notifyGlobalReset: true,
-  notifyBankedGrant: true
-});
-var SETTINGS_KEYS = [
-  "enabled",
-  "threshold",
-  "notify48h",
-  "notify24h",
-  "notifyGlobalReset",
-  "notifyBankedGrant"
-];
-var isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-function isValidThreshold(value) {
-  return typeof value === "number" && Number.isInteger(value) && value >= MIN_THRESHOLD && value <= MAX_THRESHOLD;
-}
-function parseAlertSettings(raw) {
-  if (!isObj(raw))
-    return null;
-  const keys = Object.keys(raw);
-  if (keys.length !== SETTINGS_KEYS.length)
-    return null;
-  for (const key of SETTINGS_KEYS) {
-    if (!Object.hasOwn(raw, key))
-      return null;
-  }
-  if (typeof raw.enabled !== "boolean" || !isValidThreshold(raw.threshold) || typeof raw.notify48h !== "boolean" || typeof raw.notify24h !== "boolean" || typeof raw.notifyGlobalReset !== "boolean" || typeof raw.notifyBankedGrant !== "boolean") {
-    return null;
-  }
-  return {
-    enabled: raw.enabled,
-    threshold: raw.threshold,
-    notify48h: raw.notify48h,
-    notify24h: raw.notify24h,
-    notifyGlobalReset: raw.notifyGlobalReset,
-    notifyBankedGrant: raw.notifyBankedGrant
-  };
-}
-
 // src/forecast.ts
 var SOURCE_HOST = "codex-reset.com";
 var MAX_STALE_MS = 15 * 60000;
@@ -347,7 +310,7 @@ var MAX_ID_LENGTH = 128;
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 var COMMITMENT_TYPES = new Set(["dated_commitment", "commitment"]);
-var isObj2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+var isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 var isEpochMs = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS;
 var row = (valueLabel) => ({ usedPercent: null, valueLabel });
 var isFresh = (ms, nowMs) => nowMs - ms <= MAX_STALE_MS && ms - nowMs <= MAX_FUTURE_MS;
@@ -398,7 +361,7 @@ var formatAge = (ageMs) => {
   return m === 0 ? `${h}h old` : `${h}h ${m}m old`;
 };
 var readDeadline = (win, atMs) => {
-  if (!isObj2(win) || win.target_kind !== "deadline")
+  if (!isObj(win) || win.target_kind !== "deadline")
     return null;
   const target = parseIsoMs(win.target_at);
   return target !== null && target >= atMs ? target : null;
@@ -421,7 +384,7 @@ var parseCommitment = (sig, nowMs, allowMissingId) => {
   if (sig.delivery_destination !== undefined && sig.delivery_destination !== "alerts")
     return null;
   const sigType = typeof sig.signal_type === "string" ? sig.signal_type : undefined;
-  const band = isObj2(sig.score) && typeof sig.score.band === "string" ? sig.score.band : undefined;
+  const band = isObj(sig.score) && typeof sig.score.band === "string" ? sig.score.band : undefined;
   if (sigType !== undefined) {
     if (!COMMITMENT_TYPES.has(sigType) || band !== undefined && !COMMITMENT_TYPES.has(band))
       return null;
@@ -431,7 +394,7 @@ var parseCommitment = (sig, nowMs, allowMissingId) => {
   return { id, atMs };
 };
 var inspectBoundAlert = (alert, id, atMs) => {
-  if (id === null || !isObj2(alert) || readId(alert.id) !== id)
+  if (id === null || !isObj(alert) || readId(alert.id) !== id)
     return { suppressed: false, deadlineMs: null };
   if (alert.source_at !== undefined && parseIsoMs(alert.source_at) !== atMs)
     return { suppressed: false, deadlineMs: null };
@@ -442,7 +405,7 @@ var inspectBoundAlert = (alert, id, atMs) => {
   return { suppressed: false, deadlineMs: activeWatch ? readDeadline(alert.window, atMs) : null };
 };
 var isSupersededByOpportunity = (outlook, atMs, kind) => {
-  if (!outlook || !isObj2(outlook.last_opportunity))
+  if (!outlook || !isObj(outlook.last_opportunity))
     return false;
   const oppMs = parseIsoMs(outlook.last_opportunity.at);
   if (oppMs === null || oppMs < atMs)
@@ -451,11 +414,11 @@ var isSupersededByOpportunity = (outlook, atMs, kind) => {
   return !Array.isArray(types) || types.length === 0 || types.includes(kind);
 };
 var resolveAnnouncement = (payload, lastResetAtMs, nowMs) => {
-  const rawOutlook = isObj2(payload.reset_outlook) ? payload.reset_outlook : null;
+  const rawOutlook = isObj(payload.reset_outlook) ? payload.reset_outlook : null;
   const freshOutlook = readFreshOutlook(rawOutlook, nowMs);
   const outlookUsable = freshOutlook !== null && (freshOutlook.mode === undefined || freshOutlook.mode === "announced");
-  const rawDisplay = rawOutlook && isObj2(rawOutlook.display_signal) ? rawOutlook.display_signal : null;
-  const primary = isObj2(payload.official_signal) ? payload.official_signal : null;
+  const rawDisplay = rawOutlook && isObj(rawOutlook.display_signal) ? rawOutlook.display_signal : null;
+  const primary = isObj(payload.official_signal) ? payload.official_signal : null;
   let signal;
   let base;
   let kind;
@@ -516,7 +479,7 @@ var resolveAnnouncement = (payload, lastResetAtMs, nowMs) => {
 var parseForecast = (payload, nowMs) => {
   if (typeof nowMs !== "number" || !Number.isFinite(nowMs) || nowMs < 0)
     return { ok: false, error: "Forecast timestamp is invalid" };
-  if (!isObj2(payload))
+  if (!isObj(payload))
     return { ok: false, error: "Forecast data is invalid" };
   const updatedAtMs = parseIsoMs(payload.updated_at);
   if (updatedAtMs === null)
@@ -525,7 +488,7 @@ var parseForecast = (payload, nowMs) => {
     return { ok: false, error: "Forecast data is stale" };
   if (updatedAtMs - nowMs > MAX_FUTURE_MS)
     return { ok: false, error: "Forecast timestamp is invalid" };
-  if (!isObj2(payload.probabilities))
+  if (!isObj(payload.probabilities))
     return { ok: false, error: "Forecast data is invalid" };
   const p24 = readPct(payload.probabilities.rounded_24h);
   const p48 = readPct(payload.probabilities.rounded_48h);
@@ -538,7 +501,7 @@ var parseForecast = (payload, nowMs) => {
       return { ok: false, error: "Forecast data is invalid" };
     }
   }
-  if (payload.official_signal !== undefined && payload.official_signal !== null && !isObj2(payload.official_signal)) {
+  if (payload.official_signal !== undefined && payload.official_signal !== null && !isObj(payload.official_signal)) {
     return { ok: false, error: "Forecast data is invalid" };
   }
   const resolved = resolveAnnouncement(payload, lastResetAtMs, nowMs);
@@ -557,7 +520,7 @@ var parseForecast = (payload, nowMs) => {
   };
 };
 function isValidSnapshot(value) {
-  if (!isObj2(value))
+  if (!isObj(value))
     return false;
   if (Object.keys(value).length !== 4)
     return false;
@@ -572,7 +535,7 @@ function isValidSnapshot(value) {
     return false;
   if (value.announcement === null)
     return true;
-  if (!isObj2(value.announcement) || Object.keys(value.announcement).length !== 3)
+  if (!isObj(value.announcement) || Object.keys(value.announcement).length !== 3)
     return false;
   if (!Object.hasOwn(value.announcement, "kind") || !Object.hasOwn(value.announcement, "deadlineMs") || !Object.hasOwn(value.announcement, "replacesOdds")) {
     return false;
@@ -622,6 +585,55 @@ function renderSnapshot(snapshot, nowMs, stale, reason) {
   addReasonRow(windows, reason);
   windows["Source"] = row(SOURCE_HOST);
   return { ok: true, configured: true, usage: { windows } };
+}
+
+// src/alerts-contract.ts
+var DEFAULT_THRESHOLD = 80;
+var MIN_THRESHOLD = 1;
+var MAX_THRESHOLD = 100;
+var HYSTERESIS_POINTS = 10;
+var FORECAST_UPDATED_TOPIC = "forecast-updated";
+var DEFAULT_ALERT_SETTINGS = Object.freeze({
+  enabled: true,
+  threshold: DEFAULT_THRESHOLD,
+  notify48h: true,
+  notify24h: true,
+  notifyGlobalReset: true,
+  notifyBankedGrant: true
+});
+var SETTINGS_KEYS = [
+  "enabled",
+  "threshold",
+  "notify48h",
+  "notify24h",
+  "notifyGlobalReset",
+  "notifyBankedGrant"
+];
+var isObj2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+function isValidThreshold(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= MIN_THRESHOLD && value <= MAX_THRESHOLD;
+}
+function parseAlertSettings(raw) {
+  if (!isObj2(raw))
+    return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== SETTINGS_KEYS.length)
+    return null;
+  for (const key of SETTINGS_KEYS) {
+    if (!Object.hasOwn(raw, key))
+      return null;
+  }
+  if (typeof raw.enabled !== "boolean" || !isValidThreshold(raw.threshold) || typeof raw.notify48h !== "boolean" || typeof raw.notify24h !== "boolean" || typeof raw.notifyGlobalReset !== "boolean" || typeof raw.notifyBankedGrant !== "boolean") {
+    return null;
+  }
+  return {
+    enabled: raw.enabled,
+    threshold: raw.threshold,
+    notify48h: raw.notify48h,
+    notify24h: raw.notify24h,
+    notifyGlobalReset: raw.notifyGlobalReset,
+    notifyBankedGrant: raw.notifyBankedGrant
+  };
 }
 
 // src/alerts.ts
@@ -882,6 +894,7 @@ function createAlertStore({
   let state = initialState.value;
   let settingsUnreadable = !initialSettings.ok;
   let stateUnreadable = !initialState.ok;
+  let settingsWriteFailed = false;
   let stateDirty = false;
   let settingsRevision = 0;
   let queue = Promise.resolve();
@@ -918,6 +931,14 @@ function createAlertStore({
     }
     if (settingsUnreadable || stateUnreadable)
       return false;
+    if (settingsWriteFailed) {
+      try {
+        writeJsonFileAtomic(settingsFile, settings);
+        settingsWriteFailed = false;
+      } catch {
+        return false;
+      }
+    }
     if (stateDirty)
       return saveStateSafe(state);
     return true;
@@ -976,9 +997,15 @@ function createAlertStore({
     if (!validated)
       throw new Error("Invalid alert settings");
     const thresholdChanged = validated.threshold !== settings.threshold;
-    writeJsonFileAtomic(settingsFile, validated);
+    try {
+      writeJsonFileAtomic(settingsFile, validated);
+    } catch (error) {
+      settingsWriteFailed = true;
+      throw error;
+    }
     settings = validated;
     settingsUnreadable = false;
+    settingsWriteFailed = false;
     settingsRevision += 1;
     if (thresholdChanged && !stateUnreadable) {
       const reconciled = reconcileStateForSettingsChange(state, validated, currentSnapshot);
@@ -1065,7 +1092,7 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { isAbsolute as isAbsolute2, join as join2 } from "node:path";
 var API = "https://codex-reset.com/api/forecast";
 var PROVIDER = "ext-codex-reset-forecast";
-var USER_AGENT = "openchamber-codex-reset-forecast/0.3.0 (+https://github.com/mv2sa)";
+var USER_AGENT = "openchamber-codex-reset-forecast/0.3.1 (+https://github.com/mv2sa)";
 var SCHEDULE_ID = "forecast-check";
 var MAX_BODY = 16384;
 var MAX_RESPONSE = 1e6;
@@ -1268,6 +1295,14 @@ function readBoundedBody(req, res, onBody) {
       send(res, 400, { error: "invalid request" });
   });
 }
+function readRequestLocale(req) {
+  const raw = req.headers[OPENCHAMBER_LOCALE_HEADER];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== "string")
+    return null;
+  const trimmed = value.trim();
+  return isOpenChamberLocale(trimmed) ? trimmed : null;
+}
 function createService(token, dependencies) {
   if (!token)
     throw new Error("Service configuration unavailable");
@@ -1286,6 +1321,7 @@ function createService(token, dependencies) {
       send(res, 200, { ok: true });
       return;
     }
+    const context = { locale: readRequestLocale(req) };
     if (pathname === "/quota" && req.method === "POST") {
       readBoundedBody(req, res, (raw) => {
         let parsed;
@@ -1315,12 +1351,12 @@ function createService(token, dependencies) {
           send(res, 400, { error: "invalid schedule request" });
           return;
         }
-        runSchedule(parsed).then((result) => send(res, 200, result)).catch(() => send(res, 200, { ok: true }));
+        runSchedule(parsed, context).then((result) => send(res, 200, result)).catch(() => send(res, 200, { ok: true }));
       });
       return;
     }
     if (pathname === "/state" && req.method === "GET" && dependencies.readState) {
-      dependencies.readState().then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not read forecast state." }));
+      dependencies.readState(context).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not read forecast state." }));
       return;
     }
     if (pathname === "/settings" && req.method === "PUT" && dependencies.saveSettings) {
@@ -1338,21 +1374,21 @@ function createService(token, dependencies) {
           send(res, 400, { error: "Invalid alert settings. Threshold must be an integer between 1 and 100." });
           return;
         }
-        saveSettings(parsed).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not save alert settings." }));
+        saveSettings(parsed, context).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not save alert settings." }));
       });
       return;
     }
     if (pathname === "/refresh" && req.method === "POST" && dependencies.refreshState) {
       const refreshState = dependencies.refreshState;
       readBoundedBody(req, res, () => {
-        refreshState().then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not refresh forecast." }));
+        refreshState(context).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not refresh forecast." }));
       });
       return;
     }
     if (pathname === "/test-notify" && req.method === "POST" && dependencies.testNotify) {
       const testNotify = dependencies.testNotify;
       readBoundedBody(req, res, () => {
-        testNotify().then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not send test notification." }));
+        testNotify(context).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not send test notification." }));
       });
       return;
     }
@@ -1565,62 +1601,306 @@ function createForecastController({
   };
 }
 
-// src/main.ts
+// src/locale.ts
+var DEFAULT_LOCALE = "en";
+function normalizeLocale(value, fallback = DEFAULT_LOCALE) {
+  if (typeof value !== "string")
+    return fallback;
+  const trimmed = value.trim();
+  if (!isOpenChamberLocale(trimmed))
+    return fallback;
+  try {
+    const [canonical] = Intl.getCanonicalLocales(trimmed);
+    return canonical ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// src/service-runtime.ts
 var SCHEDULE_RECENT_WINDOW_MS = 55 * 60000;
 var SCHEDULE_FETCH_TIMEOUT_MS = 8000;
-var dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR;
-if (!dataDir)
-  throw new Error("Service storage unavailable");
-var serviceHost = createServiceHost({ env: process.env });
-var alertStore = createAlertStore({
+var STORAGE_UNAVAILABLE_MESSAGE = "Codex reset forecast cannot access its OpenChamber data folder.";
+function toEmitPayload(state) {
+  const snap = state.forecast.snapshot;
+  const payload = {
+    forecast: {
+      snapshot: snap ? {
+        updatedAtMs: snap.updatedAtMs,
+        p24: snap.p24,
+        p48: snap.p48,
+        announcement: snap.announcement ? {
+          kind: snap.announcement.kind,
+          deadlineMs: snap.announcement.deadlineMs,
+          replacesOdds: snap.announcement.replacesOdds
+        } : null
+      } : null,
+      stale: state.forecast.stale,
+      expired: state.forecast.expired,
+      ageMs: state.forecast.ageMs,
+      reason: state.forecast.reason,
+      nowMs: state.forecast.nowMs
+    },
+    settings: {
+      enabled: state.settings.enabled,
+      threshold: state.settings.threshold,
+      notify48h: state.settings.notify48h,
+      notify24h: state.settings.notify24h,
+      notifyGlobalReset: state.settings.notifyGlobalReset,
+      notifyBankedGrant: state.settings.notifyBankedGrant
+    },
+    alertState: {
+      latched48h: state.alertState.latched48h,
+      latched24h: state.alertState.latched24h,
+      lastNotifiedAtMs: state.alertState.lastNotifiedAtMs,
+      lastDeliveryStatus: state.alertState.lastDeliveryStatus
+    }
+  };
+  if (state.locale !== undefined) {
+    payload.locale = state.locale;
+  }
+  if (state.revision !== undefined) {
+    payload.revision = state.revision;
+  }
+  return payload;
+}
+function createServiceRuntime({
   dataDir,
-  notify: (request) => serviceHost.notify(request)
-});
-var controller = createForecastController({
-  dataDir,
-  fetchTimeoutMs: SCHEDULE_FETCH_TIMEOUT_MS,
-  onFreshForecast: (observation, atMs) => alertStore.evaluate(observation, atMs)
-});
-var buildState = () => ({
-  forecast: controller.getForecastView(),
-  settings: alertStore.getSettings(),
-  alertState: alertStore.getStateSummary()
-});
-startService(process.env.OPENCHAMBER_SERVICE_PORT, process.env.OPENCHAMBER_SERVICE_TOKEN, {
-  readUsage: controller.readUsage,
-  runSchedule: async () => {
-    if (!alertStore.isStorageHealthy() || !alertStore.getSettings().enabled) {
+  serviceHost,
+  fetch: fetch2,
+  now = Date.now,
+  fetchTimeoutMs = SCHEDULE_FETCH_TIMEOUT_MS,
+  initialLocale
+}) {
+  let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
+  let savedLocaleSeq = 0;
+  let localeRefresh = null;
+  let stateRevision = 0;
+  let lastDesiredConfig = undefined;
+  let configQueue = Promise.resolve();
+  let emitQueue = Promise.resolve();
+  const alertStore = createAlertStore({
+    dataDir,
+    notify: (request) => serviceHost.notify(request),
+    now
+  });
+  let controller;
+  const isStorageHealthy = () => {
+    const alertHealthy = alertStore.isStorageHealthy();
+    const cacheHealthy = controller.getForecastView().reason !== "storage";
+    return alertHealthy && cacheHealthy;
+  };
+  const syncConfigHealth = (forceUnhealthy = false) => {
+    const message = !forceUnhealthy && isStorageHealthy() ? null : STORAGE_UNAVAILABLE_MESSAGE;
+    if (message === lastDesiredConfig)
+      return configQueue;
+    lastDesiredConfig = message;
+    const run = configQueue.catch(() => {
+      return;
+    }).then(async () => {
+      try {
+        await serviceHost.needsConfiguration(message);
+      } catch {
+        if (lastDesiredConfig === message) {
+          lastDesiredConfig = undefined;
+        }
+      }
+    });
+    configQueue = run;
+    return run;
+  };
+  const refreshSavedLocale = () => {
+    if (!serviceHost.readLocale)
+      return Promise.resolve();
+    if (localeRefresh)
+      return localeRefresh;
+    const startSeq = savedLocaleSeq;
+    const run = Promise.resolve().then(() => serviceHost.readLocale()).then((read) => {
+      if (savedLocaleSeq === startSeq) {
+        cachedLocale = normalizeLocale(read, cachedLocale);
+      }
+    }).catch(() => {}).finally(() => {
+      if (localeRefresh === run) {
+        localeRefresh = null;
+      }
+    });
+    localeRefresh = run;
+    return run;
+  };
+  const pickLocale = (requestLocale, persistAsSaved = false) => {
+    if (requestLocale) {
+      const normalized = normalizeLocale(requestLocale, cachedLocale);
+      if (persistAsSaved) {
+        savedLocaleSeq += 1;
+        cachedLocale = normalized;
+      }
+      return normalized;
+    }
+    refreshSavedLocale();
+    return cachedLocale;
+  };
+  const buildState = (locale = cachedLocale) => {
+    stateRevision += 1;
+    return {
+      forecast: controller.getForecastView(),
+      settings: alertStore.getSettings(),
+      alertState: alertStore.getStateSummary(),
+      locale,
+      revision: stateRevision
+    };
+  };
+  const emitForecastUpdated = (state) => {
+    if (!alertStore.isStorageHealthy()) {
+      syncConfigHealth();
+      return;
+    }
+    const payload = toEmitPayload(state ?? buildState());
+    const run = emitQueue.catch(() => {
+      return;
+    }).then(async () => {
+      try {
+        await serviceHost.emit(FORECAST_UPDATED_TOPIC, payload);
+      } catch {}
+    });
+    emitQueue = run;
+  };
+  controller = createForecastController({
+    dataDir,
+    fetch: fetch2,
+    now,
+    fetchTimeoutMs,
+    onFreshForecast: async (observation, atMs) => {
+      syncConfigHealth();
+      if (!alertStore.isStorageHealthy())
+        return;
+      emitForecastUpdated();
+      const before = JSON.stringify(alertStore.getStateSummary());
+      await alertStore.evaluate(observation, atMs);
+      syncConfigHealth();
+      if (!alertStore.isStorageHealthy())
+        return;
+      const after = JSON.stringify(alertStore.getStateSummary());
+      if (after !== before) {
+        emitForecastUpdated();
+      }
+    }
+  });
+  syncConfigHealth();
+  refreshSavedLocale();
+  const readUsage = async () => {
+    const result = await controller.readUsage();
+    syncConfigHealth();
+    return result;
+  };
+  const runSchedule = async (_request, context) => {
+    pickLocale(context?.locale, true);
+    if (!alertStore.isStorageHealthy()) {
+      syncConfigHealth();
+      return { ok: true, skipped: "disabled" };
+    }
+    syncConfigHealth();
+    if (!alertStore.getSettings().enabled) {
       return { ok: true, skipped: "disabled" };
     }
     const view = controller.getForecastView();
     if (view.snapshot && !view.expired && view.ageMs !== null && view.ageMs < SCHEDULE_RECENT_WINDOW_MS) {
       return { ok: true, skipped: "recent" };
     }
-    await controller.readUsage();
+    await readUsage();
     return { ok: true };
-  },
-  readState: async () => {
+  };
+  const readState = async (context) => {
+    const locale = pickLocale(context?.locale);
     if (!alertStore.isStorageHealthy()) {
+      syncConfigHealth();
       throw new Error("Service storage unavailable");
     }
     if (!controller.getCurrentSnapshot()) {
-      await controller.readUsage();
+      await readUsage();
+    } else {
+      syncConfigHealth();
     }
-    return buildState();
-  },
-  saveSettings: async (settings) => {
+    return buildState(locale);
+  };
+  const saveSettings = async (settings, context) => {
+    const locale = pickLocale(context?.locale);
     if (!alertStore.isStorageHealthy()) {
+      syncConfigHealth();
       throw new Error("Service storage unavailable");
     }
-    alertStore.updateSettings(settings, controller.getCurrentSnapshot());
-    return buildState();
-  },
-  refreshState: async () => {
+    try {
+      alertStore.updateSettings(settings, controller.getCurrentSnapshot());
+    } catch (error) {
+      syncConfigHealth();
+      throw error;
+    }
+    syncConfigHealth();
+    const state = buildState(locale);
+    emitForecastUpdated(state);
+    return state;
+  };
+  const refreshState = async (context) => {
+    const locale = pickLocale(context?.locale);
     if (!alertStore.isStorageHealthy()) {
+      syncConfigHealth();
       throw new Error("Service storage unavailable");
     }
-    await controller.readUsage();
-    return buildState();
-  },
-  testNotify: () => alertStore.sendTestNotification()
-});
+    await readUsage();
+    const state = buildState(locale);
+    emitForecastUpdated(state);
+    return state;
+  };
+  const testNotify = async (context) => {
+    const locale = pickLocale(context?.locale);
+    const result = await alertStore.sendTestNotification();
+    syncConfigHealth();
+    if (alertStore.isStorageHealthy()) {
+      const state = buildState(locale);
+      emitForecastUpdated(state);
+      return { ...result, revision: state.revision };
+    }
+    return result;
+  };
+  return {
+    alertStore,
+    controller,
+    buildState,
+    syncConfigHealth,
+    flushAlerts: () => controller.flushAlerts(),
+    flushConfigHealth: () => configQueue,
+    flushEmits: () => emitQueue,
+    flushLocale: () => localeRefresh ?? Promise.resolve(),
+    handlers: {
+      readUsage,
+      runSchedule,
+      readState,
+      saveSettings,
+      refreshState,
+      testNotify
+    }
+  };
+}
+
+// src/main.ts
+var serviceHost = createServiceHost({ env: process.env });
+var dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR;
+if (!dataDir) {
+  await serviceHost.needsConfiguration(STORAGE_UNAVAILABLE_MESSAGE).catch(() => {
+    return;
+  });
+  throw new Error("Service storage unavailable");
+}
+var runtime;
+try {
+  runtime = createServiceRuntime({
+    dataDir,
+    serviceHost,
+    initialLocale: process.env[OPENCHAMBER_LOCALE_ENV]
+  });
+} catch (error) {
+  await serviceHost.needsConfiguration(STORAGE_UNAVAILABLE_MESSAGE).catch(() => {
+    return;
+  });
+  throw error;
+}
+startService(process.env.OPENCHAMBER_SERVICE_PORT, process.env.OPENCHAMBER_SERVICE_TOKEN, runtime.handlers);

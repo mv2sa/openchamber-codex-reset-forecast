@@ -342,6 +342,7 @@ export function createAlertStore({
   let state: AlertState = initialState.value;
   let settingsUnreadable = !initialSettings.ok;
   let stateUnreadable = !initialState.ok;
+  let settingsWriteFailed = false;
   let stateDirty = false;
   let settingsRevision = 0;
   let queue: Promise<void> = Promise.resolve();
@@ -378,6 +379,14 @@ export function createAlertStore({
       }
     }
     if (settingsUnreadable || stateUnreadable) return false;
+    if (settingsWriteFailed) {
+      try {
+        writeJsonFileAtomic(settingsFile, settings);
+        settingsWriteFailed = false;
+      } catch {
+        return false;
+      }
+    }
     if (stateDirty) return saveStateSafe(state);
     return true;
   };
@@ -430,9 +439,15 @@ export function createAlertStore({
     const validated = parseAlertSettings(next);
     if (!validated) throw new Error('Invalid alert settings');
     const thresholdChanged = validated.threshold !== settings.threshold;
-    writeJsonFileAtomic(settingsFile, validated);
+    try {
+      writeJsonFileAtomic(settingsFile, validated);
+    } catch (error) {
+      settingsWriteFailed = true;
+      throw error;
+    }
     settings = validated;
     settingsUnreadable = false;
+    settingsWriteFailed = false;
     settingsRevision += 1;
     if (thresholdChanged && !stateUnreadable) {
       const reconciled = reconcileStateForSettingsChange(state, validated, currentSnapshot);
