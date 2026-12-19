@@ -9,14 +9,21 @@ import {
 } from './alerts-contract';
 import { createForecastController } from './cache';
 import { DEFAULT_LOCALE, normalizeLocale } from './locale';
+import {
+  createNativeSettingsBaselineStore,
+  parseNativeQuickSettings,
+  reconcileNativeSettings,
+} from './native-settings';
 import { getHostTimeZone } from './timezone';
 import type { ServiceRequestContext } from './tracker';
+import { createResetWindowWaitHandler } from './waits';
 
 export const SCHEDULE_RECENT_WINDOW_MS = 55 * 60_000;
 export const SCHEDULE_FETCH_TIMEOUT_MS = 8_000;
 export const STORAGE_UNAVAILABLE_MESSAGE = 'Codex reset forecast cannot access its OpenChamber data folder.';
 
-export type ForecastServiceHost = Pick<ServiceHost, 'notify' | 'emit' | 'needsConfiguration' | 'readLocale'>;
+export type ForecastServiceHost = Pick<ServiceHost, 'notify' | 'emit' | 'needsConfiguration' | 'readLocale'>
+  & Partial<Pick<ServiceHost, 'readSettings'>>;
 
 export type ServiceRuntimeOptions = {
   dataDir: string;
@@ -95,6 +102,8 @@ export function createServiceRuntime({
   let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
   let savedLocaleSeq = 0;
   let localeRefresh: Promise<void> | null = null;
+  let settingsMutationSeq = 0;
+  let nativeSettingsRefresh: Promise<void> | null = null;
   let stateRevision = 0;
   let lastDesiredConfig: string | null | undefined = undefined;
   let configQueue: Promise<void> = Promise.resolve();
@@ -106,6 +115,7 @@ export function createServiceRuntime({
     now,
     getLocale: () => cachedLocale,
   });
+  const nativeBaseline = createNativeSettingsBaselineStore(dataDir);
 
   let controller!: ReturnType<typeof createForecastController>;
 
@@ -197,6 +207,50 @@ export function createServiceRuntime({
     emitQueue = run;
   };
 
+  const refreshNativeSettings = (): Promise<void> => {
+    if (!serviceHost.readSettings || !alertStore.isStorageHealthy()) {
+      return Promise.resolve();
+    }
+    if (nativeSettingsRefresh) return nativeSettingsRefresh;
+    const startSeq = settingsMutationSeq;
+    const run = Promise.resolve()
+      .then(() => serviceHost.readSettings!())
+      .then((raw) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+        if (settingsMutationSeq !== startSeq || !alertStore.isStorageHealthy()) return;
+        const parsed = parseNativeQuickSettings(raw);
+        if (Object.keys(parsed).length === 0) return;
+
+        const { nextSettings, nextBaseline, changed } = reconcileNativeSettings(
+          alertStore.getSettings(),
+          nativeBaseline.get(),
+          raw,
+        );
+        if (changed) {
+          try {
+            alertStore.updateSettings(nextSettings, controller.getCurrentSnapshot());
+            nativeBaseline.save(nextBaseline);
+            void syncConfigHealth();
+            emitForecastUpdated();
+          } catch {
+            void syncConfigHealth();
+          }
+        } else {
+          nativeBaseline.save(nextBaseline);
+        }
+      })
+      .catch(() => {
+        /* Best-effort native settings read; keep persisted alert settings. */
+      })
+      .finally(() => {
+        if (nativeSettingsRefresh === run) {
+          nativeSettingsRefresh = null;
+        }
+      });
+    nativeSettingsRefresh = run;
+    return run;
+  };
+
   controller = createForecastController({
     dataDir,
     fetch,
@@ -209,6 +263,7 @@ export function createServiceRuntime({
     }),
     onFreshForecast: async (observation, atMs) => {
       void syncConfigHealth();
+      void refreshNativeSettings();
       if (!alertStore.isStorageHealthy()) return;
       emitForecastUpdated();
       const before = JSON.stringify(alertStore.getStateSummary());
@@ -224,6 +279,7 @@ export function createServiceRuntime({
 
   void syncConfigHealth();
   void refreshSavedLocale();
+  void refreshNativeSettings();
 
   const readUsage = async (context?: ServiceRequestContext): Promise<QuotaProviderUsageData> => {
     const requestLocale = pickLocale(context?.locale);
@@ -236,11 +292,19 @@ export function createServiceRuntime({
     return result;
   };
 
+  const waitHandler = createResetWindowWaitHandler({
+    readUsage,
+    getForecastView: controller.getForecastView,
+    getLastResetAtMs: () => controller.getLastResetAtMs() ?? alertStore.getState().lastResetAtMs,
+    now,
+  });
+
   const runSchedule = async (
     _request: ServiceScheduleRequest,
     context?: ServiceRequestContext,
   ): Promise<{ ok: true; skipped?: string }> => {
     pickLocale(context?.locale, true);
+    void refreshNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       void syncConfigHealth();
       return { ok: true, skipped: 'disabled' };
@@ -259,6 +323,7 @@ export function createServiceRuntime({
 
   const readState = async (context?: ServiceRequestContext): Promise<ServiceStateResponse> => {
     const locale = pickLocale(context?.locale);
+    void refreshNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       void syncConfigHealth();
       throw new Error('Service storage unavailable');
@@ -280,6 +345,7 @@ export function createServiceRuntime({
       void syncConfigHealth();
       throw new Error('Service storage unavailable');
     }
+    settingsMutationSeq += 1;
     try {
       alertStore.updateSettings(settings, controller.getCurrentSnapshot());
     } catch (error) {
@@ -294,6 +360,7 @@ export function createServiceRuntime({
 
   const refreshState = async (context?: ServiceRequestContext): Promise<ServiceStateResponse> => {
     const locale = pickLocale(context?.locale);
+    void refreshNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       void syncConfigHealth();
       throw new Error('Service storage unavailable');
@@ -319,12 +386,15 @@ export function createServiceRuntime({
   return {
     alertStore,
     controller,
+    waitHandler,
     buildState,
     syncConfigHealth,
+    refreshNativeSettings,
     flushAlerts: (): Promise<void> => controller.flushAlerts(),
     flushConfigHealth: (): Promise<void> => configQueue,
     flushEmits: (): Promise<void> => emitQueue,
     flushLocale: (): Promise<void> => localeRefresh ?? Promise.resolve(),
+    flushNativeSettings: (): Promise<void> => nativeSettingsRefresh ?? Promise.resolve(),
     handlers: {
       readUsage,
       runSchedule,
@@ -332,6 +402,9 @@ export function createServiceRuntime({
       saveSettings,
       refreshState,
       testNotify,
+      waitStart: waitHandler.start,
+      waitCheck: waitHandler.check,
+      waitStop: waitHandler.stop,
     },
   };
 }

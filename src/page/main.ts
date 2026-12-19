@@ -26,6 +26,7 @@ import {
   formatRelativeTime,
   normalizeLocale,
 } from '../locale';
+import { buildTopAlertHighlight } from './alert-banner';
 import {
   AUTO_TIME_ZONE,
   COMMON_TIME_ZONES,
@@ -62,6 +63,7 @@ function parseJson(raw: string): unknown {
 }
 
 function mountApp() {
+  const alertHighlightSlot = document.querySelector<HTMLElement>('#alert-highlight-slot')!;
   const bannerSlot = document.querySelector<HTMLElement>('#banner-slot')!;
   const statusBadgeSlot = document.querySelector<HTMLElement>('#status-badge')!;
   const asOfText = document.querySelector<HTMLElement>('#as-of-text')!;
@@ -115,6 +117,8 @@ function mountApp() {
   let pageState: PageState = createInitialPageState();
   let currentLocale = DEFAULT_LOCALE;
   let hostLocaleReceived = false;
+  let lastHostSettingsJson: string | null = null;
+  let pendingSettingsReload = false;
   let loading = false;
   let saving = false;
   let testing = false;
@@ -129,6 +133,7 @@ function mountApp() {
   const progress24h: ProgressHandle = mountProgress(progress24hSlot, { value: 0, tone: 'info', label: 'Next 24h reset probability' });
   const progress48h: ProgressHandle = mountProgress(progress48hSlot, { value: 0, tone: 'info', label: 'Next 48h reset probability' });
 
+  let alertHighlightBanner: BannerHandle | null = null;
   let banner: BannerHandle | null = null;
   let announcementBanner: BannerHandle | null = null;
   let mutedBanner: BannerHandle | null = null;
@@ -406,6 +411,10 @@ function mountApp() {
     } finally {
       loading = false;
       if (!disposed) render();
+      if (!disposed && pendingSettingsReload) {
+        pendingSettingsReload = false;
+        void fetchState(false);
+      }
     }
   }
 
@@ -478,7 +487,10 @@ function mountApp() {
       } else {
         pageState = applyTestNotifyResult(pageState, parsed, saving);
         if (parsed.delivered) {
-          testStatus = { tone: 'success', text: 'Test notification sent through OpenChamber.' };
+          testStatus = {
+            tone: 'success',
+            text: 'Test notification sent through OpenChamber. Tap it to open the Forecast page on OpenChamber 2.11.1+.',
+          };
         } else if (parsed.reason === 'extension-disabled') {
           testStatus = {
             tone: 'warning',
@@ -495,7 +507,7 @@ function mountApp() {
       };
     } finally {
       testing = false;
-      if (!disposed) renderSettings();
+      if (!disposed) render();
     }
   }
 
@@ -518,6 +530,21 @@ function mountApp() {
       ageMs,
       nowMs,
     };
+  }
+
+  function renderTopAlertHighlight(): boolean {
+    const view = liveForecastView();
+    const liveState = pageState.serviceState && view
+      ? { ...pageState.serviceState, forecast: view }
+      : pageState.serviceState;
+    const nowMs = view?.nowMs ?? Date.now();
+    const highlight = buildTopAlertHighlight(liveState, nowMs, currentLocale, effectiveDisplayTimeZone());
+    alertHighlightBanner = setBanner(
+      alertHighlightSlot,
+      alertHighlightBanner,
+      highlight ? { tone: highlight.tone, title: highlight.title, body: highlight.body } : null,
+    );
+    return highlight?.coversAnnouncement ?? false;
   }
 
   function renderHeader() {
@@ -545,7 +572,7 @@ function mountApp() {
     });
   }
 
-  function renderForecast() {
+  function renderForecast(announcementHighlightedAtTop: boolean) {
     const view = liveForecastView();
     const snap = view && !view.expired ? view.snapshot : null;
     if (!snap) {
@@ -571,18 +598,22 @@ function mountApp() {
         label: overdue ? `${label}: Awaiting confirmation` : `${label}: Announced`,
         tone: overdue ? 'warning' : 'info',
       });
-      const body = overdue
-        ? 'The expected window has passed; awaiting confirmation from the tracker.'
-        : announcement.deadlineMs !== null
-          ? `Expected by ${formatDisplayTime(announcement.deadlineMs)}.`
-          : 'Active commitment reported by the tracker.';
-      announcementBanner = setBanner(announcementSlot, announcementBanner, {
-        tone: overdue ? 'warning' : 'info',
-        title: `${label} ${overdue ? 'awaiting confirmation' : 'announced'}`,
-        body: announcement.kind === 'banked'
-          ? `${body} Eligibility varies by account.`
-          : body,
-      });
+      if (announcementHighlightedAtTop && !overdue) {
+        announcementBanner = setBanner(announcementSlot, announcementBanner, null);
+      } else {
+        const body = overdue
+          ? 'The expected window has passed; awaiting confirmation from the tracker.'
+          : announcement.deadlineMs !== null
+            ? `Expected by ${formatDisplayTime(announcement.deadlineMs)}.`
+            : 'Active commitment reported by the tracker.';
+        announcementBanner = setBanner(announcementSlot, announcementBanner, {
+          tone: overdue ? 'warning' : 'info',
+          title: `${label} ${overdue ? 'awaiting confirmation' : 'announced'}`,
+          body: announcement.kind === 'banked'
+            ? `${body} Eligibility varies by account.`
+            : body,
+        });
+      }
     } else {
       announcementBadgeSlot.hidden = true;
       announcementBanner = setBanner(announcementSlot, announcementBanner, null);
@@ -730,12 +761,13 @@ function mountApp() {
 
   function render() {
     renderHeader();
+    const announcementHighlighted = renderTopAlertHighlight();
     banner = setBanner(
       bannerSlot,
       banner,
       pageState.loadError ? { tone: 'error', title: 'Could not reach forecast service', body: pageState.loadError } : null,
     );
-    renderForecast();
+    renderForecast(announcementHighlighted);
     renderSettings();
   }
 
@@ -744,6 +776,23 @@ function mountApp() {
       render();
     }
   }) ?? (() => undefined);
+
+  const unSettings = host.onSettings((settings) => {
+    const serialized = JSON.stringify(settings);
+    if (lastHostSettingsJson === null) {
+      lastHostSettingsJson = serialized;
+      return;
+    }
+    if (serialized === lastHostSettingsJson) return;
+    lastHostSettingsJson = serialized;
+    if (started && !disposed) {
+      if (loading) {
+        pendingSettingsReload = true;
+      } else {
+        void fetchState(false);
+      }
+    }
+  });
 
   const unready = host.onReady((context) => {
     applyHostReady(context, document.documentElement);
@@ -776,7 +825,8 @@ function mountApp() {
   const onClockTick = () => {
     if (disposed || !pageState.serviceState || document.hidden) return;
     renderHeader();
-    renderForecast();
+    const announcementHighlighted = renderTopAlertHighlight();
+    renderForecast(announcementHighlighted);
     renderTestFeedback();
   };
   const clockTimer = setInterval(onClockTick, CLOCK_TICK_MS);
@@ -799,12 +849,14 @@ function mountApp() {
     sourceLink.removeEventListener('click', onSourceClick);
     unready();
     unLocale();
+    unSettings();
     unServiceEvent();
     statusBadge.dispose();
     announcementBadge.dispose();
     dirtyBadge.dispose();
     progress24h.dispose();
     progress48h.dispose();
+    alertHighlightBanner?.dispose();
     banner?.dispose();
     announcementBanner?.dispose();
     mutedBanner?.dispose();
