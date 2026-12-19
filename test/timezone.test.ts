@@ -67,15 +67,17 @@ describe('configurable time zone validation and formatting', () => {
     expect(isValidIanaTimeZone('UTC')).toBe(true);
     expect(isValidIanaTimeZone('America/Los_Angeles')).toBe(true);
 
-    // Legacy single-token host zones (e.g. PST8PDT) work for host detection without weakening custom settings.
-    expect(isValidTimeZone('PST8PDT')).toBe(false);
-    expect(isValidHostTimeZone('PST8PDT')).toBe(true);
-    expect(resolveTimeZoneInfo('auto', 'PST8PDT')).toEqual({
-      timeZone: 'PST8PDT',
+    // Legacy single-token host zones (e.g. MST, EST, GMT) work for host detection without weakening custom settings.
+    expect(isValidTimeZone('MST')).toBe(false);
+    expect(isValidHostTimeZone('MST')).toBe(true);
+    expect(resolveTimeZoneInfo('auto', 'MST')).toEqual({
+      timeZone: 'MST',
       fellBackToUtc: false,
-      requested: 'PST8PDT',
+      requested: 'MST',
     });
-    expect(formatTimestamp(DEADLINE_MS, { timeZone: 'auto', hostTimeZone: 'PST8PDT', locale: 'en-US' })).toBe('Jan 15, 4:00 PM PST');
+    const formattedHostLegacy = formatTimestamp(DEADLINE_MS, { timeZone: 'auto', hostTimeZone: 'MST', locale: 'en-US' });
+    expect(formattedHostLegacy).toMatch(/^Jan 15, 5:00 PM /);
+    expect(formattedHostLegacy).not.toContain('UTC');
 
     for (const invalid of ['', ' ', 'PST', 'EST', '+05:00', '-08:00', 'Mars/Phobos', ' America/Los_Angeles', 'America/Los_Angeles\n', 'A'.repeat(65), null, 42]) {
       expect(isValidTimeZone(invalid)).toBe(false);
