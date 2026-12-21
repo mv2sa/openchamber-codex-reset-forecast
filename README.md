@@ -10,35 +10,52 @@ Data: [codex-reset.com](https://codex-reset.com/). Desktop and mobile in OpenCha
 
 The extension comes prebuilt. You don't need an OpenAI login or API key.
 
-1. In OpenChamber 2.10.2 or later, open **Settings → Extensions**.
+1. In OpenChamber 2.11.1 or later, open **Settings → Extensions**.
 2. Paste this address into **Folder, ZIP, or URL** and choose **Add**:
 
    ```text
    https://github.com/mv2sa/openchamber-codex-reset-forecast
    ```
 
-   Or download the [prebuilt v0.3.2 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.3.2/openchamber-codex-reset-forecast-0.3.2.zip) and drop it onto the same field.
-3. Review **Run a local service** (with hourly scheduled check) and **Send notifications**. The service has the full permissions of the user running OpenChamber on the host. Choose **Allow and enable** only if you trust the extension.
+   Or download the [prebuilt v0.4.0 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.4.0/openchamber-codex-reset-forecast-0.4.0.zip) and drop it onto the same field.
+3. Review **Run a local service** (with hourly scheduled check), **Send notifications**, and **Wake sessions** (for the `reset-window` agent wait source). The service has the full permissions of the user running OpenChamber on the host. Choose **Allow and enable** only if you trust the extension.
 4. To receive desktop and phone alerts, turn on **Codex reset forecast** under **Settings → Notifications** (OpenChamber starts every extension muted).
 
 On desktop, open **Work Status → Usage** for the Usage card, or **Extension pages → Codex reset forecast** to view the forecast and configure notifications. On mobile web, tap the context ring for Usage or open **Codex reset forecast** from the sessions **More** menu. If the forecast is hidden in Usage, turn on **Settings → Usage → Codex reset forecast → Show in work status panel**. To disable or remove the extension, return to **Settings → Extensions**.
 
 ## Notifications
 
-Open **Extension pages → Codex reset forecast** to configure reset alerts:
+Open **Extension pages → Codex reset forecast** (or adjust quick toggles under **Settings → Extensions → Codex reset forecast → Reset alerts**) to configure reset alerts:
 
-- **Threshold (default 80%, configurable 1–100%):** Alerts when the **Next 48h** forecast crosses your threshold, then escalates to a **24h** alert on the same notification tag if **Next 24h** reaches the threshold. If both cross at the same time, only the 24-hour alert is sent (showing both estimates).
+- **Threshold (default 80%, configurable 1-100%):** Alerts when the **Next 48h** forecast crosses your threshold, then escalates to a **24h** alert on the same notification tag if **Next 24h** reaches the threshold. If both cross at the same time, only the 24-hour alert is sent (showing both estimates). Quick preset thresholds (`60%`, `70%`, `80%`, `90%`) in **Settings → Extensions** reconcile with saved settings without overwriting custom 1-100% thresholds saved on the Forecast page unless changed.
 - **Anti-spam re-arming:** Each window stays latched after firing until its probability drops at least 10 percentage points below your threshold or a confirmed reset advances `last_reset_at`.
 - **Official announcements:** Toggle alerts for active **Global reset** commitments (replacing the forecast alert tag) and **Banked grant** announcements (separate tag).
-- **Test notification:** Use **Send test notification** on the settings page to verify that **Settings → Notifications → Codex reset forecast** is enabled.
-- **Display time zone:** Choose **Host local time** (default), **UTC**, a common regional preset, or any valid IANA time zone (such as `America/Los_Angeles` or `Europe/London`) to format **Expected by** and **As of** timestamps consistently across the Usage card, Forecast page, and reset notifications.
+- **Tap-to-open notifications (OpenChamber 2.11.1+):** Tapping a desktop, web, or phone alert opens the Forecast page directly, highlighting any active announcement or alert delivered within the last 60 minutes at the top of the page.
+- **Test notification:** Use **Send test notification** on the settings page to verify that **Settings → Notifications → Codex reset forecast** is enabled and test tap-to-open navigation.
+- **Display time zone:** Choose **Host local time** (default), **UTC**, a common regional preset, or any valid IANA time zone (such as `America/Los_Angeles` or `Europe/London`) on the Forecast page or in **Settings → Extensions** to format **Expected by** and **As of** timestamps consistently across the Usage card, Forecast page, and reset notifications.
 - **Unsaved changes guard:** Leaving the page with unsaved settings prompts before discarding your edits via OpenChamber's `pageDirtyGuard`.
 
-Synthetic data in stock OpenChamber 2.11.0 (desktop web and browser-emulated phone):
+Synthetic data in stock OpenChamber 2.11.1 (desktop web and browser-emulated phone):
 
-![Desktop Forecast and Settings page showing 12% 24h and 22% 48h reset odds, alert threshold controls, notification toggles, and Pacific Time display time zone](docs/screenshots/settings-desktop.png)
+![Desktop Forecast and Settings page showing an active reset alert highlight banner, 86% 24h and 92% 48h reset odds, alert threshold controls, notification toggles, and Pacific Time display time zone](docs/screenshots/settings-desktop.png)
 
-<img src="docs/screenshots/settings-mobile.png" alt="Mobile Forecast and Settings page on an emulated phone showing live reset odds and threshold controls" width="390">
+<img src="docs/screenshots/settings-mobile.png" alt="Mobile Forecast and Settings page on an emulated phone showing the active reset alert highlight banner, live reset odds, and notification controls" width="390">
+
+Native quick settings in **Settings → Extensions → Codex reset forecast → Reset alerts** (OpenChamber 2.11.1, desktop and browser-emulated phone):
+
+![Desktop OpenChamber Extensions settings showing Codex reset forecast Reset alerts section with threshold selector, display time zone, and notification toggles](docs/screenshots/native-settings-desktop.png)
+
+<img src="docs/screenshots/native-settings-mobile.png" alt="Mobile OpenChamber Extensions settings on an emulated phone showing Codex reset forecast Reset alerts fields" width="390">
+
+## Agent wait source
+
+Agents can wait for a Codex reset window via `wait.start` with source `codex-reset-forecast/reset-window` (checks every 5 minutes using the same 1-request/minute rate-limited controller and honoring `Retry-After`):
+
+- `minChance24h` (integer 1-100): Wake when **Next 24h** reaches this chance.
+- `minChance48h` (integer 1-100): Wake when **Next 48h** reaches this chance.
+- `onAnnouncement` (boolean): Wake when an active **Global reset** or **Banked grant** announcement is reported.
+
+While waiting, OpenChamber shows live pending labels (for example, `Codex 24h: 64% (target 80%)`). If a probability-only wait becomes inapplicable because an official announcement replaced odds or a confirmed reset already advanced `last_reset_at`, the wait completes silently without waking the session.
 
 ## Read the forecast
 
@@ -112,4 +129,4 @@ bun run check
 
 The check rebuilds `service/main.js` and `page/main.js`, checks their syntax, runs offline tests, validates the extension with the SDK, and verifies the ZIP and staged install folder. Commit the generated bundles with their source so repository and folder installs need no build step.
 
-For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.3.2.zip` makes a separate copy, so later edits in the repository won't change the running extension.
+For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.4.0.zip` makes a separate copy, so later edits in the repository won't change the running extension.

@@ -5,9 +5,20 @@ import { isAbsolute, join } from 'node:path';
 import {
   OPENCHAMBER_LOCALE_HEADER,
   SERVICE_SCHEDULE_PATH,
+  WAITS_CHECK_PATH,
+  WAITS_START_PATH,
+  WAITS_STOP_PATH,
   isOpenChamberLocale,
   readQuotaProviderRequest,
   readServiceScheduleRequest,
+  readWaitCheckRequest,
+  readWaitStartRequest,
+  readWaitStopRequest,
+  type GuestWaitCheckRequest,
+  type GuestWaitCheckResult,
+  type GuestWaitStartRequest,
+  type GuestWaitStartResult,
+  type GuestWaitStopRequest,
   type QuotaProviderUsageData,
   type ServiceScheduleRequest,
 } from '@openchamber/sdk';
@@ -20,9 +31,10 @@ import {
 
 const API = 'https://codex-reset.com/api/forecast';
 const PROVIDER = 'ext-codex-reset-forecast';
-const USER_AGENT = 'openchamber-codex-reset-forecast/0.3.2 (+https://github.com/mv2sa)';
+const USER_AGENT = 'openchamber-codex-reset-forecast/0.4.0 (+https://github.com/mv2sa)';
 const SCHEDULE_ID = 'forecast-check';
 const MAX_BODY = 16_384;
+const MAX_WAITS_CHECK_BODY = 262_144;
 const MAX_RESPONSE = 1_000_000;
 const INTERVAL = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
@@ -45,6 +57,9 @@ type ExtraServiceHandlers = {
   saveSettings?: (settings: AlertSettingsUpdate, context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
   refreshState?: (context?: ServiceRequestContext) => Promise<ServiceStateResponse>;
   testNotify?: (context?: ServiceRequestContext) => Promise<TestNotifyResponse>;
+  waitStart?: (request: GuestWaitStartRequest, context?: ServiceRequestContext) => Promise<GuestWaitStartResult>;
+  waitCheck?: (request: GuestWaitCheckRequest, context?: ServiceRequestContext) => Promise<GuestWaitCheckResult>;
+  waitStop?: (request: GuestWaitStopRequest, context?: ServiceRequestContext) => Promise<void>;
 };
 type ServiceDependencies = (Dependencies | { readUsage: (context?: ServiceRequestContext) => Promise<QuotaProviderUsageData> }) & ExtraServiceHandlers;
 
@@ -198,12 +213,13 @@ function readBoundedBody(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   onBody: (raw: string) => void,
+  maxBytes: number = MAX_BODY,
 ): void {
   let size = 0;
   const chunks: Buffer[] = [];
   req.on('data', (chunk: Buffer) => {
     size += chunk.length;
-    if (size > MAX_BODY) {
+    if (size > maxBytes) {
       if (!res.headersSent) send(res, 413, { error: 'request too large' });
       req.resume();
       return;
@@ -211,7 +227,7 @@ function readBoundedBody(
     chunks.push(chunk);
   });
   req.on('end', () => {
-    if (size > MAX_BODY || res.headersSent) return;
+    if (size > maxBytes || res.headersSent) return;
     onBody(Buffer.concat(chunks).toString('utf8'));
   });
   req.on('error', () => { if (!res.headersSent) send(res, 400, { error: 'invalid request' }); });
@@ -306,6 +322,51 @@ export function createService(token: string, dependencies: ServiceDependencies):
         void testNotify(context)
           .then((data) => send(res, 200, data))
           .catch(() => send(res, 500, { error: 'Could not send test notification.' }));
+      });
+      return;
+    }
+    if (pathname === WAITS_START_PATH && req.method === 'POST' && dependencies.waitStart) {
+      const waitStart = dependencies.waitStart;
+      readBoundedBody(req, res, (raw) => {
+        let parsed: ReturnType<typeof readWaitStartRequest>;
+        try { parsed = readWaitStartRequest(raw); }
+        catch { parsed = null; }
+        if (!parsed) {
+          send(res, 400, { error: 'invalid wait start request' }); return;
+        }
+        void waitStart(parsed, context)
+          .then((data) => send(res, 200, data))
+          .catch(() => send(res, 500, { error: 'Could not start wait.' }));
+      });
+      return;
+    }
+    if (pathname === WAITS_CHECK_PATH && req.method === 'POST' && dependencies.waitCheck) {
+      const waitCheck = dependencies.waitCheck;
+      readBoundedBody(req, res, (raw) => {
+        let parsed: ReturnType<typeof readWaitCheckRequest>;
+        try { parsed = readWaitCheckRequest(raw); }
+        catch { parsed = null; }
+        if (!parsed) {
+          send(res, 400, { error: 'invalid wait check request' }); return;
+        }
+        void waitCheck(parsed, context)
+          .then((data) => send(res, 200, data))
+          .catch(() => send(res, 500, { error: 'Could not check waits.' }));
+      }, MAX_WAITS_CHECK_BODY);
+      return;
+    }
+    if (pathname === WAITS_STOP_PATH && req.method === 'POST' && dependencies.waitStop) {
+      const waitStop = dependencies.waitStop;
+      readBoundedBody(req, res, (raw) => {
+        let parsed: ReturnType<typeof readWaitStopRequest>;
+        try { parsed = readWaitStopRequest(raw); }
+        catch { parsed = null; }
+        if (!parsed) {
+          send(res, 400, { error: 'invalid wait stop request' }); return;
+        }
+        void waitStop(parsed, context)
+          .then(() => send(res, 200, { ok: true }))
+          .catch(() => send(res, 500, { error: 'Could not stop wait.' }));
       });
       return;
     }

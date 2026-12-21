@@ -40,6 +40,7 @@ export function createForecastController({
   let lastReason: 'retry-unknown' | 'storage' | null = null;
   let lastFetchStale = false;
   let lastMappedAt = 0;
+  let lastObservedResetAtMs: number | null = null;
   let pendingFresh: { observation: ForecastObservation; atMs: number } | null = null;
   let pendingEval: Promise<void> = Promise.resolve();
 
@@ -102,6 +103,9 @@ export function createForecastController({
           dirty = true;
         }
         flush();
+        if (obs.lastResetAtMs !== null) {
+          lastObservedResetAtMs = obs.lastResetAtMs;
+        }
         if (freshFetch) {
           pendingFresh = { observation: obs, atMs: at };
         }
@@ -206,6 +210,7 @@ export function createForecastController({
     readUsage,
     flushAlerts: (): Promise<void> => pendingEval,
     getForecastView,
+    getLastResetAtMs: (): number | null => lastObservedResetAtMs,
     getCurrentSnapshot: (): ForecastSnapshot | null => {
       try { return current(); }
       catch { return snapshot; }

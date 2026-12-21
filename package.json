@@ -1,6 +1,6 @@
 {
   "name": "openchamber-codex-reset-forecast",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Codex reset forecasts and configurable reset-imminent notifications for OpenChamber.",
   "license": "MIT",
   "private": true,
@@ -13,11 +13,11 @@
     "check": "bun run build && node --check service/main.js && node --check page/main.js && bun run test && bun run check:sdk && bun run package && bun --no-install node_modules/@openchamber/sdk/scripts/check-guest.ts dist/install"
   },
   "devDependencies": {
-    "@openchamber/sdk": "2.11.0"
+    "@openchamber/sdk": "2.11.1"
   },
   "openchamber": {
     "apiVersion": 1,
-    "engines": { "openchamber": ">=2.10.2" },
+    "engines": { "openchamber": ">=2.11.1" },
     "contributes": {
       "panel": {
         "id": "codex-reset-forecast",
@@ -30,6 +30,77 @@
         "mobile": true
       },
       "capabilities": ["notify"],
+      "settings": [
+        {
+          "title": "Reset alerts",
+          "fields": [
+            {
+              "id": "alerts-enabled",
+              "type": "boolean",
+              "label": "Enable reset notifications",
+              "description": "Check Codex reset odds hourly and send alerts when thresholds or announcements trigger.",
+              "default": true
+            },
+            {
+              "id": "alert-threshold",
+              "type": "select",
+              "label": "Alert threshold",
+              "description": "Notify when 48h or 24h reset odds reach this chance. Fine-grained 1-100% values saved on the Forecast page stay intact until changed here.",
+              "options": [
+                { "value": "60", "label": "60%" },
+                { "value": "70", "label": "70%" },
+                { "value": "80", "label": "80% (default)" },
+                { "value": "90", "label": "90%" }
+              ],
+              "default": "80"
+            },
+            {
+              "id": "alert-global-reset",
+              "type": "boolean",
+              "label": "Global reset announcements",
+              "description": "Notify when an official global reset commitment is announced.",
+              "default": true
+            },
+            {
+              "id": "alert-banked-grant",
+              "type": "boolean",
+              "label": "Banked grant announcements",
+              "description": "Notify when a banked reset grant is announced.",
+              "default": true
+            },
+            {
+              "id": "time-zone",
+              "type": "text",
+              "label": "Display time zone",
+              "description": "Use auto (host local time), UTC, or an IANA time zone such as America/Los_Angeles.",
+              "default": "auto"
+            }
+          ]
+        }
+      ],
+      "waits": [
+        {
+          "id": "reset-window",
+          "title": "Codex reset window",
+          "description": "Wakes the session when the global Codex reset forecast meets your 24h/48h probability target or an official reset announcement appears.",
+          "params": {
+            "minChance24h": {
+              "type": "number",
+              "description": "Wake when Next 24h reset probability reaches this integer percentage (1 to 100)."
+            },
+            "minChance48h": {
+              "type": "number",
+              "description": "Wake when Next 48h reset probability reaches this integer percentage (1 to 100)."
+            },
+            "onAnnouncement": {
+              "type": "boolean",
+              "description": "Wake when an active Global reset or Banked grant announcement is reported."
+            }
+          },
+          "interval": 300000,
+          "stop": true
+        }
+      ],
       "service": {
         "entry": "service/main.js",
         "runtime": "host",

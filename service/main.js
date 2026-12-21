@@ -180,6 +180,95 @@ var createServiceHost = ({ env }) => {
     }
   };
 };
+// node_modules/@openchamber/sdk/dist/waits.js
+var WAITS_START_PATH = "/waits/start";
+var WAITS_CHECK_PATH = "/waits/check";
+var WAITS_STOP_PATH = "/waits/stop";
+var WAITS_WIRE_VERSION = 1;
+var WAIT_SUMMARY_MAX = 2000;
+var WAIT_LABEL_MAX = 80;
+var parseBody = (body) => {
+  try {
+    const parsed = JSON.parse(body);
+    return Object(parsed) === parsed && parsed !== null && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+var argsOf = (wire) => {
+  if (Object(wire) !== wire || wire === undefined || Array.isArray(wire))
+    return null;
+  const args = {};
+  for (const [name, entry] of Object.entries(wire)) {
+    if (String(entry) !== entry && !Number.isFinite(entry) && entry !== true && entry !== false)
+      return null;
+    args[name] = entry;
+  }
+  return args;
+};
+var readWaitStartRequest = (body) => {
+  const wire = parseBody(body);
+  if (!wire || wire.v !== WAITS_WIRE_VERSION)
+    return null;
+  const { requestId, wait } = wire;
+  if (String(requestId) !== requestId || requestId.length === 0)
+    return null;
+  if (Object(wait) !== wait || wait === undefined)
+    return null;
+  const { id, type, session } = wait;
+  if (String(id) !== id || id.length === 0 || String(type) !== type || type.length === 0)
+    return null;
+  const args = argsOf(wait.args);
+  if (!args)
+    return null;
+  if (Object(session) !== session || session === undefined)
+    return null;
+  const sessionId = session.id;
+  if (String(sessionId) !== sessionId || sessionId.length === 0)
+    return null;
+  const directory = session.directory;
+  if (directory !== null && (String(directory) !== directory || directory.length === 0))
+    return null;
+  return { v: WAITS_WIRE_VERSION, requestId, wait: { id, type, args, session: { id: sessionId, directory } } };
+};
+var readWaitStopRequest = (body) => {
+  const wire = parseBody(body);
+  if (!wire || wire.v !== WAITS_WIRE_VERSION)
+    return null;
+  const { requestId, wait } = wire;
+  if (String(requestId) !== requestId || requestId.length === 0)
+    return null;
+  if (Object(wait) !== wait || wait === undefined || wait.state === undefined)
+    return null;
+  const { id, type, state } = wait;
+  if (String(id) !== id || id.length === 0 || String(type) !== type || type.length === 0)
+    return null;
+  const args = argsOf(wait.args);
+  if (!args)
+    return null;
+  return { v: WAITS_WIRE_VERSION, requestId, wait: { id, type, args, state } };
+};
+var readWaitCheckRequest = (body) => {
+  const wire = parseBody(body);
+  if (!wire || wire.v !== WAITS_WIRE_VERSION)
+    return null;
+  const { requestId } = wire;
+  if (String(requestId) !== requestId || requestId.length === 0 || !Array.isArray(wire.waits))
+    return null;
+  const waits = [];
+  for (const entry of wire.waits) {
+    if (Object(entry) !== entry || entry.state === undefined)
+      return null;
+    const { id, type, state } = entry;
+    if (String(id) !== id || id.length === 0 || String(type) !== type || type.length === 0)
+      return null;
+    const args = argsOf(entry.args);
+    if (!args)
+      return null;
+    waits.push({ id, type, args, state });
+  }
+  return { v: WAITS_WIRE_VERSION, requestId, waits };
+};
 // node_modules/@openchamber/sdk/dist/file-editor.js
 var patternExpressions = new Map;
 // node_modules/@openchamber/sdk/dist/opencode-plugin.js
@@ -296,7 +385,7 @@ var readQuotaProviderRequest = (body) => {
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 // src/service-runtime.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 
 // src/alerts.ts
 import { randomUUID } from "node:crypto";
@@ -385,6 +474,22 @@ function isValidTimeZone(value) {
   if (value === AUTO_TIME_ZONE)
     return true;
   return isValidIanaTimeZone(value);
+}
+function normalizeTimeZoneSyntax(raw) {
+  if (typeof raw !== "string")
+    return null;
+  const trimmed = raw.trim();
+  if (trimmed === AUTO_TIME_ZONE)
+    return AUTO_TIME_ZONE;
+  if (trimmed.toUpperCase() === "UTC")
+    return "UTC";
+  return isWellFormedIanaTimeZone(trimmed) ? trimmed : null;
+}
+function normalizeTimeZoneInput(raw) {
+  const syntax = normalizeTimeZoneSyntax(raw);
+  if (syntax === null)
+    return null;
+  return isValidTimeZone(syntax) ? syntax : null;
 }
 function getHostTimeZone() {
   try {
@@ -1332,7 +1437,7 @@ function createAlertStore({
     try {
       const result = await notify({
         title: "Test notification",
-        body: `Codex reset forecast alerts are active (threshold: ${settings.threshold}%). Data: codex-reset.com`,
+        body: `Codex reset forecast alerts are active (threshold: ${settings.threshold}%). Tap to open the Forecast page on OpenChamber 2.11.1+. Data: codex-reset.com`,
         tag: TAG_TEST,
         showWhenFocused: true
       });
@@ -1399,9 +1504,10 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { isAbsolute as isAbsolute2, join as join2 } from "node:path";
 var API = "https://codex-reset.com/api/forecast";
 var PROVIDER = "ext-codex-reset-forecast";
-var USER_AGENT = "openchamber-codex-reset-forecast/0.3.2 (+https://github.com/mv2sa)";
+var USER_AGENT = "openchamber-codex-reset-forecast/0.4.0 (+https://github.com/mv2sa)";
 var SCHEDULE_ID = "forecast-check";
 var MAX_BODY = 16384;
+var MAX_WAITS_CHECK_BODY = 262144;
 var MAX_RESPONSE = 1e6;
 var INTERVAL = 60000;
 var DEFAULT_FETCH_TIMEOUT_MS = 1e4;
@@ -1579,12 +1685,12 @@ function send(res, status, body) {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
-function readBoundedBody(req, res, onBody) {
+function readBoundedBody(req, res, onBody, maxBytes = MAX_BODY) {
   let size = 0;
   const chunks = [];
   req.on("data", (chunk) => {
     size += chunk.length;
-    if (size > MAX_BODY) {
+    if (size > maxBytes) {
       if (!res.headersSent)
         send(res, 413, { error: "request too large" });
       req.resume();
@@ -1593,7 +1699,7 @@ function readBoundedBody(req, res, onBody) {
     chunks.push(chunk);
   });
   req.on("end", () => {
-    if (size > MAX_BODY || res.headersSent)
+    if (size > maxBytes || res.headersSent)
       return;
     onBody(Buffer.concat(chunks).toString("utf8"));
   });
@@ -1699,6 +1805,57 @@ function createService(token, dependencies) {
       });
       return;
     }
+    if (pathname === WAITS_START_PATH && req.method === "POST" && dependencies.waitStart) {
+      const waitStart = dependencies.waitStart;
+      readBoundedBody(req, res, (raw) => {
+        let parsed;
+        try {
+          parsed = readWaitStartRequest(raw);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          send(res, 400, { error: "invalid wait start request" });
+          return;
+        }
+        waitStart(parsed, context).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not start wait." }));
+      });
+      return;
+    }
+    if (pathname === WAITS_CHECK_PATH && req.method === "POST" && dependencies.waitCheck) {
+      const waitCheck = dependencies.waitCheck;
+      readBoundedBody(req, res, (raw) => {
+        let parsed;
+        try {
+          parsed = readWaitCheckRequest(raw);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          send(res, 400, { error: "invalid wait check request" });
+          return;
+        }
+        waitCheck(parsed, context).then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "Could not check waits." }));
+      }, MAX_WAITS_CHECK_BODY);
+      return;
+    }
+    if (pathname === WAITS_STOP_PATH && req.method === "POST" && dependencies.waitStop) {
+      const waitStop = dependencies.waitStop;
+      readBoundedBody(req, res, (raw) => {
+        let parsed;
+        try {
+          parsed = readWaitStopRequest(raw);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          send(res, 400, { error: "invalid wait stop request" });
+          return;
+        }
+        waitStop(parsed, context).then(() => send(res, 200, { ok: true })).catch(() => send(res, 500, { error: "Could not stop wait." }));
+      });
+      return;
+    }
     send(res, 404, { error: "not found" });
   });
 }
@@ -1728,6 +1885,7 @@ function createForecastController({
   let lastReason = null;
   let lastFetchStale = false;
   let lastMappedAt = 0;
+  let lastObservedResetAtMs = null;
   let pendingFresh = null;
   let pendingEval = Promise.resolve();
   try {
@@ -1805,6 +1963,9 @@ function createForecastController({
           dirty = true;
         }
         flush();
+        if (obs.lastResetAtMs !== null) {
+          lastObservedResetAtMs = obs.lastResetAtMs;
+        }
         if (freshFetch) {
           pendingFresh = { observation: obs, atMs: at };
         }
@@ -1906,6 +2067,7 @@ function createForecastController({
     readUsage,
     flushAlerts: () => pendingEval,
     getForecastView,
+    getLastResetAtMs: () => lastObservedResetAtMs,
     getCurrentSnapshot: () => {
       try {
         return current();
@@ -1932,9 +2094,402 @@ function normalizeLocale(value, fallback = DEFAULT_LOCALE) {
   }
 }
 
+// src/native-settings.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { readFileSync as readFileSync4, renameSync as renameSync4, statSync as statSync4, unlinkSync as unlinkSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { join as join4 } from "node:path";
+var NATIVE_SETTING_IDS = {
+  enabled: "alerts-enabled",
+  threshold: "alert-threshold",
+  globalReset: "alert-global-reset",
+  bankedGrant: "alert-banked-grant",
+  timeZone: "time-zone"
+};
+var NATIVE_THRESHOLD_OPTIONS = ["60", "70", "80", "90"];
+var DEFAULT_NATIVE_QUICK_SETTINGS = Object.freeze({
+  enabled: true,
+  threshold: 80,
+  notifyGlobalReset: true,
+  notifyBankedGrant: true,
+  timeZone: DEFAULT_TIME_ZONE
+});
+var MAX_BASELINE_BYTES = 2048;
+var BASELINE_FILE = "native-settings-baseline.json";
+var VALID_THRESHOLDS = new Set(NATIVE_THRESHOLD_OPTIONS);
+function parseWireBoolean(value) {
+  if (value === "true")
+    return true;
+  if (value === "false")
+    return false;
+  return null;
+}
+function parseWireThreshold(value) {
+  if (typeof value !== "string" || !VALID_THRESHOLDS.has(value))
+    return null;
+  return Number(value);
+}
+function parseNativeQuickSettings(raw) {
+  const parsed = {};
+  const enabled = parseWireBoolean(raw[NATIVE_SETTING_IDS.enabled]);
+  if (enabled !== null)
+    parsed.enabled = enabled;
+  const threshold = parseWireThreshold(raw[NATIVE_SETTING_IDS.threshold]);
+  if (threshold !== null)
+    parsed.threshold = threshold;
+  const globalReset = parseWireBoolean(raw[NATIVE_SETTING_IDS.globalReset]);
+  if (globalReset !== null)
+    parsed.notifyGlobalReset = globalReset;
+  const bankedGrant = parseWireBoolean(raw[NATIVE_SETTING_IDS.bankedGrant]);
+  if (bankedGrant !== null)
+    parsed.notifyBankedGrant = bankedGrant;
+  const timeZone = normalizeTimeZoneInput(raw[NATIVE_SETTING_IDS.timeZone]);
+  if (timeZone !== null)
+    parsed.timeZone = timeZone;
+  return parsed;
+}
+function sameBaseline(a, b) {
+  return a !== null && a.enabled === b.enabled && a.threshold === b.threshold && a.notifyGlobalReset === b.notifyGlobalReset && a.notifyBankedGrant === b.notifyBankedGrant && a.timeZone === b.timeZone;
+}
+function reconcileNativeSettings(current, previousBaseline, rawNative) {
+  const parsed = parseNativeQuickSettings(rawNative);
+  const reference = previousBaseline ?? { ...DEFAULT_NATIVE_QUICK_SETTINGS };
+  const nextBaseline = {
+    enabled: parsed.enabled ?? reference.enabled,
+    threshold: parsed.threshold ?? reference.threshold,
+    notifyGlobalReset: parsed.notifyGlobalReset ?? reference.notifyGlobalReset,
+    notifyBankedGrant: parsed.notifyBankedGrant ?? reference.notifyBankedGrant,
+    timeZone: parsed.timeZone ?? reference.timeZone
+  };
+  const nextSettings = { ...current };
+  let changed = false;
+  if (parsed.enabled !== undefined && parsed.enabled !== reference.enabled && nextSettings.enabled !== parsed.enabled) {
+    nextSettings.enabled = parsed.enabled;
+    changed = true;
+  }
+  if (parsed.threshold !== undefined && parsed.threshold !== reference.threshold && nextSettings.threshold !== parsed.threshold) {
+    nextSettings.threshold = parsed.threshold;
+    changed = true;
+  }
+  if (parsed.notifyGlobalReset !== undefined && parsed.notifyGlobalReset !== reference.notifyGlobalReset && nextSettings.notifyGlobalReset !== parsed.notifyGlobalReset) {
+    nextSettings.notifyGlobalReset = parsed.notifyGlobalReset;
+    changed = true;
+  }
+  if (parsed.notifyBankedGrant !== undefined && parsed.notifyBankedGrant !== reference.notifyBankedGrant && nextSettings.notifyBankedGrant !== parsed.notifyBankedGrant) {
+    nextSettings.notifyBankedGrant = parsed.notifyBankedGrant;
+    changed = true;
+  }
+  if (parsed.timeZone !== undefined && parsed.timeZone !== reference.timeZone && nextSettings.timeZone !== parsed.timeZone) {
+    nextSettings.timeZone = parsed.timeZone;
+    changed = true;
+  }
+  return { nextSettings, nextBaseline, changed };
+}
+function parseBaselineJson(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return null;
+  const obj = raw;
+  if (typeof obj.enabled !== "boolean" || typeof obj.threshold !== "number" || !VALID_THRESHOLDS.has(String(obj.threshold)) || typeof obj.notifyGlobalReset !== "boolean" || typeof obj.notifyBankedGrant !== "boolean") {
+    return null;
+  }
+  const timeZone = Object.hasOwn(obj, "timeZone") ? isValidTimeZone(obj.timeZone) ? obj.timeZone : null : DEFAULT_TIME_ZONE;
+  if (timeZone === null)
+    return null;
+  return {
+    enabled: obj.enabled,
+    threshold: obj.threshold,
+    notifyGlobalReset: obj.notifyGlobalReset,
+    notifyBankedGrant: obj.notifyBankedGrant,
+    timeZone
+  };
+}
+function createNativeSettingsBaselineStore(dataDir) {
+  const file = join4(dataDir, BASELINE_FILE);
+  let baseline = null;
+  let storageHealthy = true;
+  let loadError = false;
+  try {
+    if (statSync4(file).size <= MAX_BASELINE_BYTES) {
+      const parsed = parseBaselineJson(JSON.parse(readFileSync4(file, "utf8")));
+      if (parsed === null) {
+        storageHealthy = false;
+        loadError = true;
+      } else {
+        baseline = parsed;
+      }
+    } else {
+      storageHealthy = false;
+      loadError = true;
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      storageHealthy = false;
+      loadError = true;
+    }
+  }
+  const save = (next) => {
+    if (sameBaseline(baseline, next) && storageHealthy && !loadError)
+      return true;
+    const temporary = `${file}.${randomUUID4()}.tmp`;
+    let created = false;
+    try {
+      writeFileSync4(temporary, JSON.stringify(next), { mode: 384, flag: "wx" });
+      created = true;
+      renameSync4(temporary, file);
+      baseline = { ...next };
+      storageHealthy = true;
+      loadError = false;
+      return true;
+    } catch {
+      storageHealthy = false;
+      return false;
+    } finally {
+      if (created) {
+        try {
+          unlinkSync4(temporary);
+        } catch {}
+      }
+    }
+  };
+  return {
+    get: () => baseline ? { ...baseline } : null,
+    isStorageHealthy: () => storageHealthy,
+    hasLoadError: () => loadError,
+    save
+  };
+}
+
+// src/waits.ts
+var WAIT_RESET_WINDOW_ID = "reset-window";
+var MAX_EPOCH_MS3 = 8640000000000000;
+var isEpochMs3 = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_EPOCH_MS3;
+function clampText(text, max) {
+  const cleaned = text.replace(/[<>]/g, "").trim();
+  if (cleaned.length <= max)
+    return cleaned;
+  return `${cleaned.slice(0, max - 3).trimEnd()}...`;
+}
+function parseResetWindowParams(args) {
+  let minChance24h = null;
+  if (args.minChance24h !== undefined) {
+    if (!isValidThreshold(args.minChance24h)) {
+      return { ok: false, error: "minChance24h must be an integer between 1 and 100." };
+    }
+    minChance24h = args.minChance24h;
+  }
+  let minChance48h = null;
+  if (args.minChance48h !== undefined) {
+    if (!isValidThreshold(args.minChance48h)) {
+      return { ok: false, error: "minChance48h must be an integer between 1 and 100." };
+    }
+    minChance48h = args.minChance48h;
+  }
+  let onAnnouncement = false;
+  if (args.onAnnouncement !== undefined) {
+    if (typeof args.onAnnouncement !== "boolean") {
+      return { ok: false, error: "onAnnouncement must be a boolean." };
+    }
+    onAnnouncement = args.onAnnouncement;
+  }
+  if (minChance24h === null && minChance48h === null && !onAnnouncement) {
+    return {
+      ok: false,
+      error: "Specify at least one condition: minChance24h (1-100), minChance48h (1-100), or onAnnouncement: true."
+    };
+  }
+  return { ok: true, params: { minChance24h, minChance48h, onAnnouncement } };
+}
+function parseWaitState(raw, fallbackNowMs) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw;
+    const startedAtMs = isEpochMs3(obj.startedAtMs) ? obj.startedAtMs : fallbackNowMs;
+    const baselineLastResetAtMs = obj.baselineLastResetAtMs === null || isEpochMs3(obj.baselineLastResetAtMs) ? obj.baselineLastResetAtMs : null;
+    const lastCheckedAtMs = isEpochMs3(obj.lastCheckedAtMs) ? obj.lastCheckedAtMs : startedAtMs;
+    return { startedAtMs, baselineLastResetAtMs, lastCheckedAtMs };
+  }
+  return {
+    startedAtMs: fallbackNowMs,
+    baselineLastResetAtMs: null,
+    lastCheckedAtMs: fallbackNowMs
+  };
+}
+function formatPendingLabel(params, view) {
+  const snap = view && !view.expired ? view.snapshot : null;
+  if (!snap) {
+    if (params.minChance24h !== null && params.minChance48h === null) {
+      return clampText(`Codex 24h: awaiting forecast (target ${params.minChance24h}%)`, WAIT_LABEL_MAX);
+    }
+    if (params.minChance48h !== null && params.minChance24h === null) {
+      return clampText(`Codex 48h: awaiting forecast (target ${params.minChance48h}%)`, WAIT_LABEL_MAX);
+    }
+    if (params.minChance24h !== null && params.minChance48h !== null) {
+      return clampText(`Codex reset: awaiting forecast (24h ${params.minChance24h}%, 48h ${params.minChance48h}%)`, WAIT_LABEL_MAX);
+    }
+    return clampText("Codex reset: awaiting forecast (announcements)", WAIT_LABEL_MAX);
+  }
+  if (snap.announcement?.replacesOdds) {
+    const kindLabel = snap.announcement.kind === "banked" ? "Banked grant" : "Global reset";
+    const overdue = snap.announcement.deadlineMs !== null && (view?.nowMs ?? 0) > snap.announcement.deadlineMs;
+    return clampText(overdue ? `Codex ${kindLabel}: awaiting confirmation` : `Codex ${kindLabel}: announced`, WAIT_LABEL_MAX);
+  }
+  const staleTag = view?.stale ? " stale" : "";
+  const annSuffix = params.onAnnouncement && (params.minChance24h !== null || params.minChance48h !== null) ? ", +ann" : "";
+  if (params.minChance24h !== null && params.minChance48h === null) {
+    return clampText(`Codex 24h: ${snap.p24}%${staleTag} (target ${params.minChance24h}%${annSuffix})`, WAIT_LABEL_MAX);
+  }
+  if (params.minChance48h !== null && params.minChance24h === null) {
+    return clampText(`Codex 48h: ${snap.p48}%${staleTag} (target ${params.minChance48h}%${annSuffix})`, WAIT_LABEL_MAX);
+  }
+  if (params.minChance24h !== null && params.minChance48h !== null) {
+    return clampText(`Codex 24h ${snap.p24}%/${params.minChance24h}%, 48h ${snap.p48}%/${params.minChance48h}%${staleTag}${annSuffix}`, WAIT_LABEL_MAX);
+  }
+  return clampText(`Codex reset: ${snap.p24}%/24h, ${snap.p48}%/48h${staleTag} (announcements)`, WAIT_LABEL_MAX);
+}
+function buildFiredSummary(triggers, snap, includeAnnouncement) {
+  const parts = [
+    `Codex reset window condition met (${triggers.join("; ")}).`
+  ];
+  if (includeAnnouncement && snap.announcement) {
+    const label = snap.announcement.kind === "banked" ? "Banked grant" : "Global reset";
+    const deadlineText = snap.announcement.deadlineMs !== null ? ` expected by ${formatUtc(snap.announcement.deadlineMs)}` : "";
+    const eligibilityText = snap.announcement.kind === "banked" ? " (eligibility varies by account)" : "";
+    parts.push(`Active announcement: ${label}${deadlineText}${eligibilityText}.`);
+  }
+  if (!snap.announcement || !snap.announcement.replacesOdds) {
+    parts.push(`Current forecast: Next 24h ${snap.p24}%, Next 48h ${snap.p48}%.`);
+  }
+  parts.push(`As of ${formatUtc(snap.updatedAtMs)}. Source: codex-reset.com.`);
+  return clampText(parts.join(" "), WAIT_SUMMARY_MAX);
+}
+function createResetWindowWaitHandler({
+  readUsage,
+  getForecastView,
+  getLastResetAtMs,
+  now = Date.now
+}) {
+  const activeWaitIds = new Set;
+  const start = async (request) => {
+    if (request.wait.type !== WAIT_RESET_WINDOW_ID) {
+      return { ok: false, error: `Unknown wait type "${request.wait.type}".` };
+    }
+    const parsed = parseResetWindowParams(request.wait.args);
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error };
+    }
+    const atMs = now();
+    const state = {
+      startedAtMs: atMs,
+      baselineLastResetAtMs: getLastResetAtMs(),
+      lastCheckedAtMs: atMs
+    };
+    activeWaitIds.add(request.wait.id);
+    const view = getForecastView();
+    return {
+      ok: true,
+      state,
+      label: formatPendingLabel(parsed.params, view)
+    };
+  };
+  const check = async (request) => {
+    const relevant = request.waits.filter((entry) => entry.type === WAIT_RESET_WINDOW_ID);
+    if (relevant.length === 0) {
+      return { results: [] };
+    }
+    await readUsage();
+    const view = getForecastView();
+    const atMs = view.nowMs;
+    const currentLastResetAtMs = getLastResetAtMs();
+    const results = [];
+    for (const entry of relevant) {
+      const parsed = parseResetWindowParams(entry.args);
+      if (!parsed.ok) {
+        activeWaitIds.delete(entry.id);
+        results.push({ id: entry.id, complete: true });
+        continue;
+      }
+      const params = parsed.params;
+      const waitState = parseWaitState(entry.state, atMs);
+      const nextState = {
+        ...waitState,
+        lastCheckedAtMs: atMs
+      };
+      const snap = view.snapshot && !view.expired ? view.snapshot : null;
+      if (!snap || view.stale) {
+        results.push({
+          id: entry.id,
+          fired: false,
+          state: nextState,
+          label: formatPendingLabel(params, view)
+        });
+        continue;
+      }
+      const announcement = snap.announcement;
+      const activeAnnouncement = announcement !== null && (announcement.deadlineMs === null || atMs <= announcement.deadlineMs);
+      const resetFloor = waitState.baselineLastResetAtMs !== null ? Math.max(waitState.baselineLastResetAtMs, waitState.startedAtMs) : waitState.startedAtMs;
+      const resetOccurredAfterStart = currentLastResetAtMs !== null && currentLastResetAtMs > resetFloor;
+      if (currentLastResetAtMs !== null && (nextState.baselineLastResetAtMs === null || currentLastResetAtMs > nextState.baselineLastResetAtMs)) {
+        nextState.baselineLastResetAtMs = currentLastResetAtMs;
+      }
+      if (!params.onAnnouncement && resetOccurredAfterStart) {
+        activeWaitIds.delete(entry.id);
+        results.push({ id: entry.id, complete: true });
+        continue;
+      }
+      const triggers = [];
+      if (params.onAnnouncement && activeAnnouncement) {
+        const label = announcement.kind === "banked" ? "Banked grant" : "Global reset";
+        triggers.push(`${label} announced`);
+      }
+      const oddsVisible = !announcement || !announcement.replacesOdds;
+      if (oddsVisible) {
+        if (params.minChance24h !== null && snap.p24 >= params.minChance24h) {
+          triggers.push(`Next 24h ${snap.p24}% (target ${params.minChance24h}%)`);
+        }
+        if (params.minChance48h !== null && snap.p48 >= params.minChance48h) {
+          triggers.push(`Next 48h ${snap.p48}% (target ${params.minChance48h}%)`);
+        }
+      }
+      if (triggers.length > 0) {
+        activeWaitIds.delete(entry.id);
+        results.push({
+          id: entry.id,
+          fired: true,
+          summary: buildFiredSummary(triggers, snap, activeAnnouncement)
+        });
+        continue;
+      }
+      const oddsReplacedWithoutAnnouncementTrigger = !params.onAnnouncement && announcement !== null && announcement.replacesOdds;
+      if (oddsReplacedWithoutAnnouncementTrigger) {
+        activeWaitIds.delete(entry.id);
+        results.push({ id: entry.id, complete: true });
+        continue;
+      }
+      results.push({
+        id: entry.id,
+        fired: false,
+        state: nextState,
+        label: formatPendingLabel(params, view)
+      });
+    }
+    return { results };
+  };
+  const stop = async (request) => {
+    if (request.wait.type === WAIT_RESET_WINDOW_ID) {
+      activeWaitIds.delete(request.wait.id);
+    }
+  };
+  return {
+    start,
+    check,
+    stop,
+    getActiveCount: () => activeWaitIds.size,
+    hasActiveWait: (id) => activeWaitIds.has(id)
+  };
+}
+
 // src/service-runtime.ts
 var SCHEDULE_RECENT_WINDOW_MS = 55 * 60000;
 var SCHEDULE_FETCH_TIMEOUT_MS = 8000;
+var NATIVE_SETTINGS_SYNC_TIMEOUT_MS = 1500;
 var STORAGE_UNAVAILABLE_MESSAGE = "Codex reset forecast cannot access its OpenChamber data folder.";
 function toEmitPayload(state) {
   const snap = state.forecast.snapshot;
@@ -1992,13 +2547,24 @@ function createServiceRuntime({
   fetch: fetch2,
   now = Date.now,
   fetchTimeoutMs = SCHEDULE_FETCH_TIMEOUT_MS,
+  nativeSettingsTimeoutMs = NATIVE_SETTINGS_SYNC_TIMEOUT_MS,
   initialLocale
 }) {
-  const generation = randomUUID4();
+  const generation = randomUUID5();
   const hostTimeZone = getHostTimeZone();
   let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
   let savedLocaleSeq = 0;
   let localeRefresh = null;
+  let settingsMutationSeq = 0;
+  const fieldMutationSeq = {
+    enabled: 0,
+    threshold: 0,
+    notifyGlobalReset: 0,
+    notifyBankedGrant: 0,
+    timeZone: 0
+  };
+  let pendingBaseline = null;
+  let nativeSettingsRefresh = null;
   let stateRevision = 0;
   let lastDesiredConfig = undefined;
   let configQueue = Promise.resolve();
@@ -2009,11 +2575,13 @@ function createServiceRuntime({
     now,
     getLocale: () => cachedLocale
   });
+  const nativeBaseline = createNativeSettingsBaselineStore(dataDir);
   let controller;
   const isStorageHealthy = () => {
     const alertHealthy = alertStore.isStorageHealthy();
     const cacheHealthy = controller.getForecastView().reason !== "storage";
-    return alertHealthy && cacheHealthy;
+    const baselineHealthy = nativeBaseline.isStorageHealthy() && pendingBaseline === null;
+    return alertHealthy && cacheHealthy && baselineHealthy;
   };
   const syncConfigHealth = (forceUnhealthy = false) => {
     const message = !forceUnhealthy && isStorageHealthy() ? null : STORAGE_UNAVAILABLE_MESSAGE;
@@ -2091,6 +2659,108 @@ function createServiceRuntime({
     });
     emitQueue = run;
   };
+  const flushPendingBaseline = () => {
+    if (!pendingBaseline)
+      return true;
+    if (nativeBaseline.save(pendingBaseline)) {
+      pendingBaseline = null;
+      return true;
+    }
+    return false;
+  };
+  const refreshNativeSettings = () => {
+    if (!serviceHost.readSettings) {
+      return Promise.resolve(true);
+    }
+    if (!alertStore.isStorageHealthy()) {
+      return Promise.resolve(false);
+    }
+    if (nativeSettingsRefresh)
+      return nativeSettingsRefresh;
+    const startSeq = settingsMutationSeq;
+    const run = Promise.resolve().then(() => serviceHost.readSettings()).then((raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return true;
+      if (!alertStore.isStorageHealthy())
+        return false;
+      const parsed = parseNativeQuickSettings(raw);
+      if (Object.keys(parsed).length === 0) {
+        flushPendingBaseline();
+        return !nativeBaseline.hasLoadError();
+      }
+      if (nativeBaseline.hasLoadError() && pendingBaseline === null) {
+        syncConfigHealth(true);
+        return false;
+      }
+      const effectiveBaseline = pendingBaseline ?? nativeBaseline.get();
+      const currentSettings = alertStore.getSettings();
+      const { nextSettings, nextBaseline, changed } = reconcileNativeSettings(currentSettings, effectiveBaseline, raw);
+      const mergedSettings = { ...nextSettings };
+      let mergedChanged = changed;
+      if (settingsMutationSeq !== startSeq) {
+        mergedChanged = false;
+        for (const key of ["enabled", "threshold", "notifyGlobalReset", "notifyBankedGrant", "timeZone"]) {
+          if (fieldMutationSeq[key] > startSeq) {
+            mergedSettings[key] = currentSettings[key];
+          } else if (mergedSettings[key] !== currentSettings[key]) {
+            mergedChanged = true;
+          }
+        }
+      }
+      if (mergedChanged) {
+        try {
+          alertStore.updateSettings(mergedSettings, controller.getCurrentSnapshot());
+        } catch {
+          syncConfigHealth(true);
+          return false;
+        }
+        if (!nativeBaseline.save(nextBaseline)) {
+          pendingBaseline = { ...nextBaseline };
+          syncConfigHealth(true);
+        } else {
+          pendingBaseline = null;
+          syncConfigHealth();
+        }
+        emitForecastUpdated();
+        return true;
+      }
+      if (!nativeBaseline.save(nextBaseline)) {
+        pendingBaseline = { ...nextBaseline };
+        syncConfigHealth(true);
+      } else {
+        pendingBaseline = null;
+        syncConfigHealth();
+      }
+      return true;
+    }).catch(() => false).finally(() => {
+      if (nativeSettingsRefresh === run) {
+        nativeSettingsRefresh = null;
+      }
+    });
+    nativeSettingsRefresh = run;
+    return run;
+  };
+  const awaitNativeSettings = async (timeoutMs = nativeSettingsTimeoutMs) => {
+    if (!serviceHost.readSettings)
+      return true;
+    if (!alertStore.isStorageHealthy())
+      return false;
+    const pending = refreshNativeSettings();
+    if (timeoutMs <= 0)
+      return false;
+    let timer;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined)
+        clearTimeout(timer);
+    }
+  };
   controller = createForecastController({
     dataDir,
     fetch: fetch2,
@@ -2103,9 +2773,12 @@ function createServiceRuntime({
     }),
     onFreshForecast: async (observation, atMs) => {
       syncConfigHealth();
+      const synced = await awaitNativeSettings();
       if (!alertStore.isStorageHealthy())
         return;
       emitForecastUpdated();
+      if (!synced)
+        return;
       const before = JSON.stringify(alertStore.getStateSummary());
       await alertStore.evaluate(observation, atMs);
       syncConfigHealth();
@@ -2119,8 +2792,10 @@ function createServiceRuntime({
   });
   syncConfigHealth();
   refreshSavedLocale();
+  refreshNativeSettings();
   const readUsage = async (context) => {
     const requestLocale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     const result = await controller.readUsage({
       timeZone: alertStore.getSettings().timeZone,
       locale: requestLocale,
@@ -2129,8 +2804,19 @@ function createServiceRuntime({
     syncConfigHealth();
     return result;
   };
+  const waitHandler = createResetWindowWaitHandler({
+    readUsage,
+    getForecastView: controller.getForecastView,
+    getLastResetAtMs: () => controller.getLastResetAtMs() ?? alertStore.getState().lastResetAtMs,
+    now
+  });
   const runSchedule = async (_request, context) => {
     pickLocale(context?.locale, true);
+    const synced = await awaitNativeSettings();
+    if (!synced) {
+      syncConfigHealth();
+      return { ok: true, skipped: "settings-timeout" };
+    }
     if (!alertStore.isStorageHealthy()) {
       syncConfigHealth();
       return { ok: true, skipped: "disabled" };
@@ -2148,6 +2834,7 @@ function createServiceRuntime({
   };
   const readState = async (context) => {
     const locale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       syncConfigHealth();
       throw new Error("Service storage unavailable");
@@ -2165,11 +2852,23 @@ function createServiceRuntime({
       syncConfigHealth();
       throw new Error("Service storage unavailable");
     }
+    if (pendingBaseline !== null && !flushPendingBaseline()) {
+      syncConfigHealth(true);
+      throw new Error("Service storage unavailable");
+    }
+    const before = alertStore.getSettings();
+    let updated;
     try {
-      alertStore.updateSettings(settings, controller.getCurrentSnapshot());
+      updated = alertStore.updateSettings(settings, controller.getCurrentSnapshot());
     } catch (error) {
       syncConfigHealth();
       throw error;
+    }
+    settingsMutationSeq += 1;
+    for (const key of ["enabled", "threshold", "notifyGlobalReset", "notifyBankedGrant", "timeZone"]) {
+      if (updated[key] !== before[key]) {
+        fieldMutationSeq[key] = settingsMutationSeq;
+      }
     }
     syncConfigHealth();
     const state = buildState(locale);
@@ -2178,6 +2877,7 @@ function createServiceRuntime({
   };
   const refreshState = async (context) => {
     const locale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       syncConfigHealth();
       throw new Error("Service storage unavailable");
@@ -2201,19 +2901,27 @@ function createServiceRuntime({
   return {
     alertStore,
     controller,
+    waitHandler,
     buildState,
     syncConfigHealth,
+    refreshNativeSettings,
     flushAlerts: () => controller.flushAlerts(),
     flushConfigHealth: () => configQueue,
     flushEmits: () => emitQueue,
     flushLocale: () => localeRefresh ?? Promise.resolve(),
+    flushNativeSettings: () => nativeSettingsRefresh ? nativeSettingsRefresh.then(() => {
+      return;
+    }) : Promise.resolve(),
     handlers: {
       readUsage,
       runSchedule,
       readState,
       saveSettings,
       refreshState,
-      testNotify
+      testNotify,
+      waitStart: waitHandler.start,
+      waitCheck: waitHandler.check,
+      waitStop: waitHandler.stop
     }
   };
 }

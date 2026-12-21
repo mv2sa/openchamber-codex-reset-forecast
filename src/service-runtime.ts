@@ -9,14 +9,22 @@ import {
 } from './alerts-contract';
 import { createForecastController } from './cache';
 import { DEFAULT_LOCALE, normalizeLocale } from './locale';
+import {
+  createNativeSettingsBaselineStore,
+  parseNativeQuickSettings,
+  reconcileNativeSettings,
+} from './native-settings';
 import { getHostTimeZone } from './timezone';
 import type { ServiceRequestContext } from './tracker';
+import { createResetWindowWaitHandler } from './waits';
 
 export const SCHEDULE_RECENT_WINDOW_MS = 55 * 60_000;
 export const SCHEDULE_FETCH_TIMEOUT_MS = 8_000;
+export const NATIVE_SETTINGS_SYNC_TIMEOUT_MS = 1_500;
 export const STORAGE_UNAVAILABLE_MESSAGE = 'Codex reset forecast cannot access its OpenChamber data folder.';
 
-export type ForecastServiceHost = Pick<ServiceHost, 'notify' | 'emit' | 'needsConfiguration' | 'readLocale'>;
+export type ForecastServiceHost = Pick<ServiceHost, 'notify' | 'emit' | 'needsConfiguration' | 'readLocale'>
+  & Partial<Pick<ServiceHost, 'readSettings'>>;
 
 export type ServiceRuntimeOptions = {
   dataDir: string;
@@ -24,6 +32,7 @@ export type ServiceRuntimeOptions = {
   fetch?: typeof globalThis.fetch;
   now?: () => number;
   fetchTimeoutMs?: number;
+  nativeSettingsTimeoutMs?: number;
   initialLocale?: string;
 };
 
@@ -88,6 +97,7 @@ export function createServiceRuntime({
   fetch,
   now = Date.now,
   fetchTimeoutMs = SCHEDULE_FETCH_TIMEOUT_MS,
+  nativeSettingsTimeoutMs = NATIVE_SETTINGS_SYNC_TIMEOUT_MS,
   initialLocale,
 }: ServiceRuntimeOptions) {
   const generation = randomUUID();
@@ -95,6 +105,16 @@ export function createServiceRuntime({
   let cachedLocale = normalizeLocale(initialLocale, DEFAULT_LOCALE);
   let savedLocaleSeq = 0;
   let localeRefresh: Promise<void> | null = null;
+  let settingsMutationSeq = 0;
+  const fieldMutationSeq: Record<'enabled' | 'threshold' | 'notifyGlobalReset' | 'notifyBankedGrant' | 'timeZone', number> = {
+    enabled: 0,
+    threshold: 0,
+    notifyGlobalReset: 0,
+    notifyBankedGrant: 0,
+    timeZone: 0,
+  };
+  let pendingBaseline: import('./native-settings').NativeQuickSettings | null = null;
+  let nativeSettingsRefresh: Promise<boolean> | null = null;
   let stateRevision = 0;
   let lastDesiredConfig: string | null | undefined = undefined;
   let configQueue: Promise<void> = Promise.resolve();
@@ -106,13 +126,15 @@ export function createServiceRuntime({
     now,
     getLocale: () => cachedLocale,
   });
+  const nativeBaseline = createNativeSettingsBaselineStore(dataDir);
 
   let controller!: ReturnType<typeof createForecastController>;
 
   const isStorageHealthy = (): boolean => {
     const alertHealthy = alertStore.isStorageHealthy();
     const cacheHealthy = controller.getForecastView().reason !== 'storage';
-    return alertHealthy && cacheHealthy;
+    const baselineHealthy = nativeBaseline.isStorageHealthy() && pendingBaseline === null;
+    return alertHealthy && cacheHealthy && baselineHealthy;
   };
 
   const syncConfigHealth = (forceUnhealthy = false): Promise<void> => {
@@ -197,6 +219,124 @@ export function createServiceRuntime({
     emitQueue = run;
   };
 
+  const flushPendingBaseline = (): boolean => {
+    if (!pendingBaseline) return true;
+    if (nativeBaseline.save(pendingBaseline)) {
+      pendingBaseline = null;
+      return true;
+    }
+    return false;
+  };
+
+  const refreshNativeSettings = (): Promise<boolean> => {
+    if (!serviceHost.readSettings) {
+      return Promise.resolve(true);
+    }
+    if (!alertStore.isStorageHealthy()) {
+      return Promise.resolve(false);
+    }
+    if (nativeSettingsRefresh) return nativeSettingsRefresh;
+    const startSeq = settingsMutationSeq;
+    const run = Promise.resolve()
+      .then(() => serviceHost.readSettings!())
+      .then((raw): boolean => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return true;
+        if (!alertStore.isStorageHealthy()) return false;
+        const parsed = parseNativeQuickSettings(raw);
+        if (Object.keys(parsed).length === 0) {
+          flushPendingBaseline();
+          return !nativeBaseline.hasLoadError();
+        }
+
+        // If an existing baseline file was corrupt or unreadable on startup, block applying
+        // native overrides over saved page settings rather than treating it as a fresh install.
+        if (nativeBaseline.hasLoadError() && pendingBaseline === null) {
+          void syncConfigHealth(true);
+          return false;
+        }
+
+        const effectiveBaseline = pendingBaseline ?? nativeBaseline.get();
+        const currentSettings = alertStore.getSettings();
+        const { nextSettings, nextBaseline, changed } = reconcileNativeSettings(
+          currentSettings,
+          effectiveBaseline,
+          raw,
+        );
+
+        // If a Forecast page save succeeded while readSettings() was in flight, consume only the
+        // conflicting native fields edited on the page while still applying unrelated native changes
+        // (such as a concurrent notification opt-out).
+        const mergedSettings = { ...nextSettings };
+        let mergedChanged = changed;
+        if (settingsMutationSeq !== startSeq) {
+          mergedChanged = false;
+          for (const key of ['enabled', 'threshold', 'notifyGlobalReset', 'notifyBankedGrant', 'timeZone'] as const) {
+            if (fieldMutationSeq[key] > startSeq) {
+              (mergedSettings as Record<string, unknown>)[key] = currentSettings[key];
+            } else if (mergedSettings[key] !== currentSettings[key]) {
+              mergedChanged = true;
+            }
+          }
+        }
+
+        if (mergedChanged) {
+          // Persist alert settings FIRST so a settings write failure never permanently consumes
+          // the native change into the baseline. If baseline persistence then fails, retain
+          // pendingBaseline in memory so the value is not replayed and flushes on recovery.
+          try {
+            alertStore.updateSettings(mergedSettings, controller.getCurrentSnapshot());
+          } catch {
+            void syncConfigHealth(true);
+            return false;
+          }
+          if (!nativeBaseline.save(nextBaseline)) {
+            pendingBaseline = { ...nextBaseline };
+            void syncConfigHealth(true);
+          } else {
+            pendingBaseline = null;
+            void syncConfigHealth();
+          }
+          emitForecastUpdated();
+          return true;
+        }
+
+        if (!nativeBaseline.save(nextBaseline)) {
+          pendingBaseline = { ...nextBaseline };
+          void syncConfigHealth(true);
+        } else {
+          pendingBaseline = null;
+          void syncConfigHealth();
+        }
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        if (nativeSettingsRefresh === run) {
+          nativeSettingsRefresh = null;
+        }
+      });
+    nativeSettingsRefresh = run;
+    return run;
+  };
+
+  const awaitNativeSettings = async (timeoutMs = nativeSettingsTimeoutMs): Promise<boolean> => {
+    if (!serviceHost.readSettings) return true;
+    if (!alertStore.isStorageHealthy()) return false;
+    const pending = refreshNativeSettings();
+    if (timeoutMs <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
   controller = createForecastController({
     dataDir,
     fetch,
@@ -209,8 +349,10 @@ export function createServiceRuntime({
     }),
     onFreshForecast: async (observation, atMs) => {
       void syncConfigHealth();
+      const synced = await awaitNativeSettings();
       if (!alertStore.isStorageHealthy()) return;
       emitForecastUpdated();
+      if (!synced) return;
       const before = JSON.stringify(alertStore.getStateSummary());
       await alertStore.evaluate(observation, atMs);
       void syncConfigHealth();
@@ -224,9 +366,11 @@ export function createServiceRuntime({
 
   void syncConfigHealth();
   void refreshSavedLocale();
+  void refreshNativeSettings();
 
   const readUsage = async (context?: ServiceRequestContext): Promise<QuotaProviderUsageData> => {
     const requestLocale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     const result = await controller.readUsage({
       timeZone: alertStore.getSettings().timeZone,
       locale: requestLocale,
@@ -236,11 +380,23 @@ export function createServiceRuntime({
     return result;
   };
 
+  const waitHandler = createResetWindowWaitHandler({
+    readUsage,
+    getForecastView: controller.getForecastView,
+    getLastResetAtMs: () => controller.getLastResetAtMs() ?? alertStore.getState().lastResetAtMs,
+    now,
+  });
+
   const runSchedule = async (
     _request: ServiceScheduleRequest,
     context?: ServiceRequestContext,
   ): Promise<{ ok: true; skipped?: string }> => {
     pickLocale(context?.locale, true);
+    const synced = await awaitNativeSettings();
+    if (!synced) {
+      void syncConfigHealth();
+      return { ok: true, skipped: 'settings-timeout' };
+    }
     if (!alertStore.isStorageHealthy()) {
       void syncConfigHealth();
       return { ok: true, skipped: 'disabled' };
@@ -259,6 +415,7 @@ export function createServiceRuntime({
 
   const readState = async (context?: ServiceRequestContext): Promise<ServiceStateResponse> => {
     const locale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       void syncConfigHealth();
       throw new Error('Service storage unavailable');
@@ -280,11 +437,23 @@ export function createServiceRuntime({
       void syncConfigHealth();
       throw new Error('Service storage unavailable');
     }
+    if (pendingBaseline !== null && !flushPendingBaseline()) {
+      void syncConfigHealth(true);
+      throw new Error('Service storage unavailable');
+    }
+    const before = alertStore.getSettings();
+    let updated;
     try {
-      alertStore.updateSettings(settings, controller.getCurrentSnapshot());
+      updated = alertStore.updateSettings(settings, controller.getCurrentSnapshot());
     } catch (error) {
       void syncConfigHealth();
       throw error;
+    }
+    settingsMutationSeq += 1;
+    for (const key of ['enabled', 'threshold', 'notifyGlobalReset', 'notifyBankedGrant', 'timeZone'] as const) {
+      if (updated[key] !== before[key]) {
+        fieldMutationSeq[key] = settingsMutationSeq;
+      }
     }
     void syncConfigHealth();
     const state = buildState(locale);
@@ -294,6 +463,7 @@ export function createServiceRuntime({
 
   const refreshState = async (context?: ServiceRequestContext): Promise<ServiceStateResponse> => {
     const locale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       void syncConfigHealth();
       throw new Error('Service storage unavailable');
@@ -319,12 +489,15 @@ export function createServiceRuntime({
   return {
     alertStore,
     controller,
+    waitHandler,
     buildState,
     syncConfigHealth,
+    refreshNativeSettings,
     flushAlerts: (): Promise<void> => controller.flushAlerts(),
     flushConfigHealth: (): Promise<void> => configQueue,
     flushEmits: (): Promise<void> => emitQueue,
     flushLocale: (): Promise<void> => localeRefresh ?? Promise.resolve(),
+    flushNativeSettings: (): Promise<void> => (nativeSettingsRefresh ? nativeSettingsRefresh.then(() => undefined) : Promise.resolve()),
     handlers: {
       readUsage,
       runSchedule,
@@ -332,6 +505,9 @@ export function createServiceRuntime({
       saveSettings,
       refreshState,
       testNotify,
+      waitStart: waitHandler.start,
+      waitCheck: waitHandler.check,
+      waitStop: waitHandler.stop,
     },
   };
 }
