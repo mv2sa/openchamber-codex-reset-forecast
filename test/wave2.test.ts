@@ -875,7 +875,7 @@ describe('Wave 2: agent wait source lifecycle (reset-window)', () => {
       await restarted.flushNativeSettings();
       expect(restarted.alertStore.getSettings().threshold).toBe(73);
 
-      // Baseline persistence failure (read-only data dir) reports needsConfiguration without applying unpersisted overrides.
+      // Baseline persistence failure (read-only data dir) reports needsConfiguration and blocks page saves while pendingBaseline is unflushed.
       const configNotices: Array<string | null> = [];
       chmodSync(dir, 0o500);
       try {
@@ -900,6 +900,28 @@ describe('Wave 2: agent wait source lifecycle (reset-window)', () => {
       } finally {
         chmodSync(dir, 0o700);
       }
+
+      // Corrupt baseline file on startup must be treated as an error (blocking native overrides), NOT as a fresh install.
+      writeFileSync(join(dir, 'native-settings-baseline.json'), '{corrupt json', { mode: 0o600 });
+      const corruptNotices: Array<string | null> = [];
+      const corruptRuntime = createServiceRuntime({
+        dataDir: dir,
+        serviceHost: {
+          readSettings: async () => ({ [NATIVE_SETTING_IDS.threshold]: '60' }),
+          notify: async () => ({ delivered: true }),
+          emit: async () => ({ delivered: true }),
+          needsConfiguration: async (msg) => {
+            corruptNotices.push(msg);
+            return { saved: true };
+          },
+        },
+        now: () => BASE_TIME,
+        fetch: async () => Response.json(forecastPayload(BASE_TIME, 30, 40)),
+      });
+      await corruptRuntime.flushNativeSettings();
+      await corruptRuntime.flushConfigHealth();
+      expect(corruptRuntime.alertStore.getSettings().threshold).toBe(73);
+      expect(corruptNotices.some((msg) => typeof msg === 'string' && msg.includes('data folder'))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1020,6 +1042,50 @@ describe('Wave 2: agent wait source lifecycle (reset-window)', () => {
           waits: [{ id: 'wNullBase', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80 }, state: afterStaleState }],
         });
         expect(freshCheck.results[0]).toEqual({ id: 'wNullBase', complete: true });
+
+        // 4. Overdue banked announcement with visible odds must NOT be labeled "Active announcement" when probability fires.
+        const overdueAt = time - 10 * 60_000;
+        const overdueDir = mkdtempSync(join(tmpdir(), 'forecast-waits-overdue-'));
+        try {
+          const overdueRuntime = createServiceRuntime({
+            dataDir: overdueDir,
+            serviceHost: {
+              notify: async () => ({ delivered: true }),
+              emit: async () => ({ delivered: true }),
+              needsConfiguration: async () => ({ saved: true }),
+            },
+            now: () => time,
+            fetch: async () => Response.json({
+              ...forecastPayload(time, 90, 95, { last_reset_at: new Date(PREV_RESET).toISOString() }),
+              official_signal: {
+                tweet_id: 'sig-overdue-banked',
+                at: new Date(overdueAt - 60_000).toISOString(),
+                kind: 'signal',
+                signal_type: 'banked_grant',
+                delivery_destination: 'alerts',
+                window: { target_kind: 'deadline', target_at: new Date(overdueAt).toISOString() },
+              },
+            }),
+          });
+          const sOver = await overdueRuntime.handlers.waitStart({
+            v: 1,
+            requestId: 'ov-1',
+            wait: { id: 'wOver', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80, onAnnouncement: true }, session: { id: 's1', directory: null } },
+          });
+          expect(sOver.ok).toBe(true);
+          if (!sOver.ok) throw new Error('expected ok');
+          const chkOver = await overdueRuntime.handlers.waitCheck({
+            v: 1,
+            requestId: 'ov-chk',
+            waits: [{ id: 'wOver', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80, onAnnouncement: true }, state: sOver.state ?? null }],
+          });
+          expect(chkOver.results[0]).toMatchObject({ id: 'wOver', fired: true });
+          if ('summary' in chkOver.results[0]) {
+            expect(chkOver.results[0].summary).not.toContain('Active announcement');
+          }
+        } finally {
+          rmSync(overdueDir, { recursive: true, force: true });
+        }
       } finally {
         rmSync(staleDir, { recursive: true, force: true });
       }

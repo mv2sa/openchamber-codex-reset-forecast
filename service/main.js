@@ -2206,19 +2206,28 @@ function createNativeSettingsBaselineStore(dataDir) {
   const file = join4(dataDir, BASELINE_FILE);
   let baseline = null;
   let storageHealthy = true;
+  let loadError = false;
   try {
     if (statSync4(file).size <= MAX_BASELINE_BYTES) {
-      baseline = parseBaselineJson(JSON.parse(readFileSync4(file, "utf8")));
+      const parsed = parseBaselineJson(JSON.parse(readFileSync4(file, "utf8")));
+      if (parsed === null) {
+        storageHealthy = false;
+        loadError = true;
+      } else {
+        baseline = parsed;
+      }
     } else {
-      try {
-        unlinkSync4(file);
-      } catch {}
+      storageHealthy = false;
+      loadError = true;
     }
   } catch (error) {
-    if (error.code !== "ENOENT") {}
+    if (error.code !== "ENOENT") {
+      storageHealthy = false;
+      loadError = true;
+    }
   }
   const save = (next) => {
-    if (sameBaseline(baseline, next) && storageHealthy)
+    if (sameBaseline(baseline, next) && storageHealthy && !loadError)
       return true;
     const temporary = `${file}.${randomUUID4()}.tmp`;
     let created = false;
@@ -2228,6 +2237,7 @@ function createNativeSettingsBaselineStore(dataDir) {
       renameSync4(temporary, file);
       baseline = { ...next };
       storageHealthy = true;
+      loadError = false;
       return true;
     } catch {
       storageHealthy = false;
@@ -2243,6 +2253,7 @@ function createNativeSettingsBaselineStore(dataDir) {
   return {
     get: () => baseline ? { ...baseline } : null,
     isStorageHealthy: () => storageHealthy,
+    hasLoadError: () => loadError,
     save
   };
 }
@@ -2333,11 +2344,11 @@ function formatPendingLabel(params, view) {
   }
   return clampText(`Codex reset: ${snap.p24}%/24h, ${snap.p48}%/48h${staleTag} (announcements)`, WAIT_LABEL_MAX);
 }
-function buildFiredSummary(triggers, snap) {
+function buildFiredSummary(triggers, snap, includeAnnouncement) {
   const parts = [
     `Codex reset window condition met (${triggers.join("; ")}).`
   ];
-  if (snap.announcement) {
+  if (includeAnnouncement && snap.announcement) {
     const label = snap.announcement.kind === "banked" ? "Banked grant" : "Global reset";
     const deadlineText = snap.announcement.deadlineMs !== null ? ` expected by ${formatUtc(snap.announcement.deadlineMs)}` : "";
     const eligibilityText = snap.announcement.kind === "banked" ? " (eligibility varies by account)" : "";
@@ -2442,7 +2453,7 @@ function createResetWindowWaitHandler({
         results.push({
           id: entry.id,
           fired: true,
-          summary: buildFiredSummary(triggers, snap)
+          summary: buildFiredSummary(triggers, snap, activeAnnouncement)
         });
         continue;
       }
@@ -2675,7 +2686,11 @@ function createServiceRuntime({
       const parsed = parseNativeQuickSettings(raw);
       if (Object.keys(parsed).length === 0) {
         flushPendingBaseline();
-        return true;
+        return !nativeBaseline.hasLoadError();
+      }
+      if (nativeBaseline.hasLoadError() && pendingBaseline === null) {
+        syncConfigHealth(true);
+        return false;
       }
       const effectiveBaseline = pendingBaseline ?? nativeBaseline.get();
       const currentSettings = alertStore.getSettings();
@@ -2780,6 +2795,7 @@ function createServiceRuntime({
   refreshNativeSettings();
   const readUsage = async (context) => {
     const requestLocale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     const result = await controller.readUsage({
       timeZone: alertStore.getSettings().timeZone,
       locale: requestLocale,
@@ -2836,6 +2852,10 @@ function createServiceRuntime({
       syncConfigHealth();
       throw new Error("Service storage unavailable");
     }
+    if (pendingBaseline !== null && !flushPendingBaseline()) {
+      syncConfigHealth(true);
+      throw new Error("Service storage unavailable");
+    }
     const before = alertStore.getSettings();
     let updated;
     try {
@@ -2850,7 +2870,6 @@ function createServiceRuntime({
         fieldMutationSeq[key] = settingsMutationSeq;
       }
     }
-    flushPendingBaseline();
     syncConfigHealth();
     const state = buildState(locale);
     emitForecastUpdated(state);

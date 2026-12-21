@@ -245,7 +245,14 @@ export function createServiceRuntime({
         const parsed = parseNativeQuickSettings(raw);
         if (Object.keys(parsed).length === 0) {
           flushPendingBaseline();
-          return true;
+          return !nativeBaseline.hasLoadError();
+        }
+
+        // If an existing baseline file was corrupt or unreadable on startup, block applying
+        // native overrides over saved page settings rather than treating it as a fresh install.
+        if (nativeBaseline.hasLoadError() && pendingBaseline === null) {
+          void syncConfigHealth(true);
+          return false;
         }
 
         const effectiveBaseline = pendingBaseline ?? nativeBaseline.get();
@@ -363,6 +370,7 @@ export function createServiceRuntime({
 
   const readUsage = async (context?: ServiceRequestContext): Promise<QuotaProviderUsageData> => {
     const requestLocale = pickLocale(context?.locale);
+    await awaitNativeSettings();
     const result = await controller.readUsage({
       timeZone: alertStore.getSettings().timeZone,
       locale: requestLocale,
@@ -429,6 +437,10 @@ export function createServiceRuntime({
       void syncConfigHealth();
       throw new Error('Service storage unavailable');
     }
+    if (pendingBaseline !== null && !flushPendingBaseline()) {
+      void syncConfigHealth(true);
+      throw new Error('Service storage unavailable');
+    }
     const before = alertStore.getSettings();
     let updated;
     try {
@@ -443,7 +455,6 @@ export function createServiceRuntime({
         fieldMutationSeq[key] = settingsMutationSeq;
       }
     }
-    flushPendingBaseline();
     void syncConfigHealth();
     const state = buildState(locale);
     emitForecastUpdated(state);

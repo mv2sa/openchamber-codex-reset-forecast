@@ -140,11 +140,12 @@ function formatPendingLabel(params: ResetWindowParams, view: ForecastStateView |
 function buildFiredSummary(
   triggers: string[],
   snap: ForecastSnapshot,
+  includeAnnouncement: boolean,
 ): string {
   const parts: string[] = [
     `Codex reset window condition met (${triggers.join('; ')}).`,
   ];
-  if (snap.announcement) {
+  if (includeAnnouncement && snap.announcement) {
     const label = snap.announcement.kind === 'banked' ? 'Banked grant' : 'Global reset';
     const deadlineText = snap.announcement.deadlineMs !== null
       ? ` expected by ${formatUtc(snap.announcement.deadlineMs)}`
@@ -287,7 +288,7 @@ export function createResetWindowWaitHandler({
         results.push({
           id: entry.id,
           fired: true,
-          summary: buildFiredSummary(triggers, snap),
+          summary: buildFiredSummary(triggers, snap, activeAnnouncement),
         });
         continue;
       }
