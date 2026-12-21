@@ -1504,7 +1504,7 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { isAbsolute as isAbsolute2, join as join2 } from "node:path";
 var API = "https://codex-reset.com/api/forecast";
 var PROVIDER = "ext-codex-reset-forecast";
-var USER_AGENT = "openchamber-codex-reset-forecast/0.4.0 (+https://github.com/mv2sa)";
+var USER_AGENT = "openchamber-codex-reset-forecast/0.4.1 (+https://github.com/mv2sa)";
 var SCHEDULE_ID = "forecast-check";
 var MAX_BODY = 16384;
 var MAX_WAITS_CHECK_BODY = 262144;

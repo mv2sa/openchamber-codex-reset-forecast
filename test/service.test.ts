@@ -56,7 +56,7 @@ describe('service', () => {
       expect(url).toBe('https://codex-reset.com/api/forecast');
       expect(options?.method).toBe('GET');
       expect(options?.redirect).toBe('error');
-      expect(options?.headers).toEqual({ accept: 'application/json', 'user-agent': 'openchamber-codex-reset-forecast/0.4.0 (+https://github.com/mv2sa)' });
+      expect(options?.headers).toEqual({ accept: 'application/json', 'user-agent': 'openchamber-codex-reset-forecast/0.4.1 (+https://github.com/mv2sa)' });
       expect(options?.signal).toBeDefined();
       return pending;
     } });
