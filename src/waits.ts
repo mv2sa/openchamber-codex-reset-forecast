@@ -221,13 +221,13 @@ export function createResetWindowWaitHandler({
       const waitState = parseWaitState(entry.state, atMs);
       const nextState: ResetWindowWaitState = {
         ...waitState,
-        baselineLastResetAtMs: waitState.baselineLastResetAtMs ?? currentLastResetAtMs,
         lastCheckedAtMs: atMs,
       };
 
       const snap = view.snapshot && !view.expired ? view.snapshot : null;
       if (!snap || view.stale) {
-        // Never fire on stale/outage or expired forecasts; update pending label only.
+        // Never fire or advance the reset baseline on stale/outage or expired forecasts;
+        // preserve the original baseline until fresh data is evaluated.
         results.push({
           id: entry.id,
           fired: false,
@@ -240,6 +240,31 @@ export function createResetWindowWaitHandler({
       const announcement = snap.announcement;
       const activeAnnouncement = announcement !== null
         && (announcement.deadlineMs === null || atMs <= announcement.deadlineMs);
+
+      // A confirmed reset invalidates a probability-only wait only when it postdates both the
+      // previously known cycle baseline and the time this wait was registered.
+      const resetFloor = waitState.baselineLastResetAtMs !== null
+        ? Math.max(waitState.baselineLastResetAtMs, waitState.startedAtMs)
+        : waitState.startedAtMs;
+      const resetOccurredAfterStart = currentLastResetAtMs !== null && currentLastResetAtMs > resetFloor;
+
+      // Advance tracked baseline whenever we observe a newer confirmed reset (including an
+      // unobserved pre-registration reset or a reset that occurs during an announcement wait).
+      if (
+        currentLastResetAtMs !== null
+        && (nextState.baselineLastResetAtMs === null || currentLastResetAtMs > nextState.baselineLastResetAtMs)
+      ) {
+        nextState.baselineLastResetAtMs = currentLastResetAtMs;
+      }
+
+      // Probability-only waits become inapplicable BEFORE probability triggers when a confirmed
+      // reset already advanced the cycle (preventing false wakes on the next cycle's odds),
+      // or when an announcement replaces odds. Announcement-subscribed waits stay active across resets.
+      if (!params.onAnnouncement && resetOccurredAfterStart) {
+        activeWaitIds.delete(entry.id);
+        results.push({ id: entry.id, complete: true });
+        continue;
+      }
 
       const triggers: string[] = [];
       if (params.onAnnouncement && activeAnnouncement) {
@@ -267,13 +292,8 @@ export function createResetWindowWaitHandler({
         continue;
       }
 
-      // Condition becomes inapplicable when:
-      // 1. An active announcement replaces probability odds and the caller did not subscribe to announcements, or
-      // 2. A confirmed reset advanced last_reset_at past the cycle baseline without triggering this wait.
       const oddsReplacedWithoutAnnouncementTrigger = !params.onAnnouncement && announcement !== null && announcement.replacesOdds;
-      const resetBaseline = waitState.baselineLastResetAtMs ?? waitState.startedAtMs;
-      const resetAlreadyOccurred = currentLastResetAtMs !== null && currentLastResetAtMs > resetBaseline;
-      if (oddsReplacedWithoutAnnouncementTrigger || resetAlreadyOccurred) {
+      if (oddsReplacedWithoutAnnouncementTrigger) {
         activeWaitIds.delete(entry.id);
         results.push({ id: entry.id, complete: true });
         continue;

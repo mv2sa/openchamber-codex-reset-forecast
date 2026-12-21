@@ -31,7 +31,7 @@ import {
 
 const API = 'https://codex-reset.com/api/forecast';
 const PROVIDER = 'ext-codex-reset-forecast';
-const USER_AGENT = 'openchamber-codex-reset-forecast/0.3.2 (+https://github.com/mv2sa)';
+const USER_AGENT = 'openchamber-codex-reset-forecast/0.4.0 (+https://github.com/mv2sa)';
 const SCHEDULE_ID = 'forecast-check';
 const MAX_BODY = 16_384;
 const MAX_WAITS_CHECK_BODY = 262_144;

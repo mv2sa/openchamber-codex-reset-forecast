@@ -164,6 +164,7 @@ function parseBaselineJson(raw: unknown): NativeQuickSettings | null {
 export function createNativeSettingsBaselineStore(dataDir: string) {
   const file = join(dataDir, BASELINE_FILE);
   let baseline: NativeQuickSettings | null = null;
+  let storageHealthy = true;
 
   try {
     if (statSync(file).size <= MAX_BASELINE_BYTES) {
@@ -178,7 +179,7 @@ export function createNativeSettingsBaselineStore(dataDir: string) {
   }
 
   const save = (next: NativeQuickSettings): boolean => {
-    if (sameBaseline(baseline, next)) return true;
+    if (sameBaseline(baseline, next) && storageHealthy) return true;
     const temporary = `${file}.${randomUUID()}.tmp`;
     let created = false;
     try {
@@ -186,8 +187,10 @@ export function createNativeSettingsBaselineStore(dataDir: string) {
       created = true;
       renameSync(temporary, file);
       baseline = { ...next };
+      storageHealthy = true;
       return true;
     } catch {
+      storageHealthy = false;
       return false;
     } finally {
       if (created) {
@@ -198,6 +201,7 @@ export function createNativeSettingsBaselineStore(dataDir: string) {
 
   return {
     get: (): NativeQuickSettings | null => (baseline ? { ...baseline } : null),
+    isStorageHealthy: (): boolean => storageHealthy,
     save,
   };
 }

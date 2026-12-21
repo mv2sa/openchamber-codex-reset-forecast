@@ -35,11 +35,17 @@ Open **Extension pages → Codex reset forecast** (or adjust quick toggles under
 - **Display time zone:** Choose **Host local time** (default), **UTC**, a common regional preset, or any valid IANA time zone (such as `America/Los_Angeles` or `Europe/London`) on the Forecast page or in **Settings → Extensions** to format **Expected by** and **As of** timestamps consistently across the Usage card, Forecast page, and reset notifications.
 - **Unsaved changes guard:** Leaving the page with unsaved settings prompts before discarding your edits via OpenChamber's `pageDirtyGuard`.
 
-Synthetic data in stock OpenChamber 2.11.0 (desktop web and browser-emulated phone):
+Synthetic data in stock OpenChamber 2.11.1 (desktop web and browser-emulated phone):
 
-![Desktop Forecast and Settings page showing 12% 24h and 22% 48h reset odds, alert threshold controls, notification toggles, and Pacific Time display time zone](docs/screenshots/settings-desktop.png)
+![Desktop Forecast and Settings page showing an active reset alert highlight banner, 86% 24h and 92% 48h reset odds, alert threshold controls, notification toggles, and Pacific Time display time zone](docs/screenshots/settings-desktop.png)
 
-<img src="docs/screenshots/settings-mobile.png" alt="Mobile Forecast and Settings page on an emulated phone showing live reset odds and threshold controls" width="390">
+<img src="docs/screenshots/settings-mobile.png" alt="Mobile Forecast and Settings page on an emulated phone showing the active reset alert highlight banner, live reset odds, and notification controls" width="390">
+
+Native quick settings in **Settings → Extensions → Codex reset forecast → Reset alerts** (OpenChamber 2.11.1, desktop and browser-emulated phone):
+
+![Desktop OpenChamber Extensions settings showing Codex reset forecast Reset alerts section with threshold selector, display time zone, and notification toggles](docs/screenshots/native-settings-desktop.png)
+
+<img src="docs/screenshots/native-settings-mobile.png" alt="Mobile OpenChamber Extensions settings on an emulated phone showing Codex reset forecast Reset alerts fields" width="390">
 
 ## Agent wait source
 

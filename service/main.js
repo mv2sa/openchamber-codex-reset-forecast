@@ -1504,7 +1504,7 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { isAbsolute as isAbsolute2, join as join2 } from "node:path";
 var API = "https://codex-reset.com/api/forecast";
 var PROVIDER = "ext-codex-reset-forecast";
-var USER_AGENT = "openchamber-codex-reset-forecast/0.3.2 (+https://github.com/mv2sa)";
+var USER_AGENT = "openchamber-codex-reset-forecast/0.4.0 (+https://github.com/mv2sa)";
 var SCHEDULE_ID = "forecast-check";
 var MAX_BODY = 16384;
 var MAX_WAITS_CHECK_BODY = 262144;
@@ -2205,6 +2205,7 @@ function parseBaselineJson(raw) {
 function createNativeSettingsBaselineStore(dataDir) {
   const file = join4(dataDir, BASELINE_FILE);
   let baseline = null;
+  let storageHealthy = true;
   try {
     if (statSync4(file).size <= MAX_BASELINE_BYTES) {
       baseline = parseBaselineJson(JSON.parse(readFileSync4(file, "utf8")));
@@ -2217,7 +2218,7 @@ function createNativeSettingsBaselineStore(dataDir) {
     if (error.code !== "ENOENT") {}
   }
   const save = (next) => {
-    if (sameBaseline(baseline, next))
+    if (sameBaseline(baseline, next) && storageHealthy)
       return true;
     const temporary = `${file}.${randomUUID4()}.tmp`;
     let created = false;
@@ -2226,8 +2227,10 @@ function createNativeSettingsBaselineStore(dataDir) {
       created = true;
       renameSync4(temporary, file);
       baseline = { ...next };
+      storageHealthy = true;
       return true;
     } catch {
+      storageHealthy = false;
       return false;
     } finally {
       if (created) {
@@ -2239,6 +2242,7 @@ function createNativeSettingsBaselineStore(dataDir) {
   };
   return {
     get: () => baseline ? { ...baseline } : null,
+    isStorageHealthy: () => storageHealthy,
     save
   };
 }
@@ -2395,7 +2399,6 @@ function createResetWindowWaitHandler({
       const waitState = parseWaitState(entry.state, atMs);
       const nextState = {
         ...waitState,
-        baselineLastResetAtMs: waitState.baselineLastResetAtMs ?? currentLastResetAtMs,
         lastCheckedAtMs: atMs
       };
       const snap = view.snapshot && !view.expired ? view.snapshot : null;
@@ -2410,6 +2413,16 @@ function createResetWindowWaitHandler({
       }
       const announcement = snap.announcement;
       const activeAnnouncement = announcement !== null && (announcement.deadlineMs === null || atMs <= announcement.deadlineMs);
+      const resetFloor = waitState.baselineLastResetAtMs !== null ? Math.max(waitState.baselineLastResetAtMs, waitState.startedAtMs) : waitState.startedAtMs;
+      const resetOccurredAfterStart = currentLastResetAtMs !== null && currentLastResetAtMs > resetFloor;
+      if (currentLastResetAtMs !== null && (nextState.baselineLastResetAtMs === null || currentLastResetAtMs > nextState.baselineLastResetAtMs)) {
+        nextState.baselineLastResetAtMs = currentLastResetAtMs;
+      }
+      if (!params.onAnnouncement && resetOccurredAfterStart) {
+        activeWaitIds.delete(entry.id);
+        results.push({ id: entry.id, complete: true });
+        continue;
+      }
       const triggers = [];
       if (params.onAnnouncement && activeAnnouncement) {
         const label = announcement.kind === "banked" ? "Banked grant" : "Global reset";
@@ -2434,9 +2447,7 @@ function createResetWindowWaitHandler({
         continue;
       }
       const oddsReplacedWithoutAnnouncementTrigger = !params.onAnnouncement && announcement !== null && announcement.replacesOdds;
-      const resetBaseline = waitState.baselineLastResetAtMs ?? waitState.startedAtMs;
-      const resetAlreadyOccurred = currentLastResetAtMs !== null && currentLastResetAtMs > resetBaseline;
-      if (oddsReplacedWithoutAnnouncementTrigger || resetAlreadyOccurred) {
+      if (oddsReplacedWithoutAnnouncementTrigger) {
         activeWaitIds.delete(entry.id);
         results.push({ id: entry.id, complete: true });
         continue;
@@ -2467,6 +2478,7 @@ function createResetWindowWaitHandler({
 // src/service-runtime.ts
 var SCHEDULE_RECENT_WINDOW_MS = 55 * 60000;
 var SCHEDULE_FETCH_TIMEOUT_MS = 8000;
+var NATIVE_SETTINGS_SYNC_TIMEOUT_MS = 1500;
 var STORAGE_UNAVAILABLE_MESSAGE = "Codex reset forecast cannot access its OpenChamber data folder.";
 function toEmitPayload(state) {
   const snap = state.forecast.snapshot;
@@ -2524,6 +2536,7 @@ function createServiceRuntime({
   fetch: fetch2,
   now = Date.now,
   fetchTimeoutMs = SCHEDULE_FETCH_TIMEOUT_MS,
+  nativeSettingsTimeoutMs = NATIVE_SETTINGS_SYNC_TIMEOUT_MS,
   initialLocale
 }) {
   const generation = randomUUID5();
@@ -2532,6 +2545,14 @@ function createServiceRuntime({
   let savedLocaleSeq = 0;
   let localeRefresh = null;
   let settingsMutationSeq = 0;
+  const fieldMutationSeq = {
+    enabled: 0,
+    threshold: 0,
+    notifyGlobalReset: 0,
+    notifyBankedGrant: 0,
+    timeZone: 0
+  };
+  let pendingBaseline = null;
   let nativeSettingsRefresh = null;
   let stateRevision = 0;
   let lastDesiredConfig = undefined;
@@ -2548,7 +2569,8 @@ function createServiceRuntime({
   const isStorageHealthy = () => {
     const alertHealthy = alertStore.isStorageHealthy();
     const cacheHealthy = controller.getForecastView().reason !== "storage";
-    return alertHealthy && cacheHealthy;
+    const baselineHealthy = nativeBaseline.isStorageHealthy() && pendingBaseline === null;
+    return alertHealthy && cacheHealthy && baselineHealthy;
   };
   const syncConfigHealth = (forceUnhealthy = false) => {
     const message = !forceUnhealthy && isStorageHealthy() ? null : STORAGE_UNAVAILABLE_MESSAGE;
@@ -2626,41 +2648,103 @@ function createServiceRuntime({
     });
     emitQueue = run;
   };
+  const flushPendingBaseline = () => {
+    if (!pendingBaseline)
+      return true;
+    if (nativeBaseline.save(pendingBaseline)) {
+      pendingBaseline = null;
+      return true;
+    }
+    return false;
+  };
   const refreshNativeSettings = () => {
-    if (!serviceHost.readSettings || !alertStore.isStorageHealthy()) {
-      return Promise.resolve();
+    if (!serviceHost.readSettings) {
+      return Promise.resolve(true);
+    }
+    if (!alertStore.isStorageHealthy()) {
+      return Promise.resolve(false);
     }
     if (nativeSettingsRefresh)
       return nativeSettingsRefresh;
     const startSeq = settingsMutationSeq;
     const run = Promise.resolve().then(() => serviceHost.readSettings()).then((raw) => {
       if (!raw || typeof raw !== "object" || Array.isArray(raw))
-        return;
-      if (settingsMutationSeq !== startSeq || !alertStore.isStorageHealthy())
-        return;
+        return true;
+      if (!alertStore.isStorageHealthy())
+        return false;
       const parsed = parseNativeQuickSettings(raw);
-      if (Object.keys(parsed).length === 0)
-        return;
-      const { nextSettings, nextBaseline, changed } = reconcileNativeSettings(alertStore.getSettings(), nativeBaseline.get(), raw);
-      if (changed) {
+      if (Object.keys(parsed).length === 0) {
+        flushPendingBaseline();
+        return true;
+      }
+      const effectiveBaseline = pendingBaseline ?? nativeBaseline.get();
+      const currentSettings = alertStore.getSettings();
+      const { nextSettings, nextBaseline, changed } = reconcileNativeSettings(currentSettings, effectiveBaseline, raw);
+      const mergedSettings = { ...nextSettings };
+      let mergedChanged = changed;
+      if (settingsMutationSeq !== startSeq) {
+        mergedChanged = false;
+        for (const key of ["enabled", "threshold", "notifyGlobalReset", "notifyBankedGrant", "timeZone"]) {
+          if (fieldMutationSeq[key] > startSeq) {
+            mergedSettings[key] = currentSettings[key];
+          } else if (mergedSettings[key] !== currentSettings[key]) {
+            mergedChanged = true;
+          }
+        }
+      }
+      if (mergedChanged) {
         try {
-          alertStore.updateSettings(nextSettings, controller.getCurrentSnapshot());
-          nativeBaseline.save(nextBaseline);
-          syncConfigHealth();
-          emitForecastUpdated();
+          alertStore.updateSettings(mergedSettings, controller.getCurrentSnapshot());
         } catch {
+          syncConfigHealth(true);
+          return false;
+        }
+        if (!nativeBaseline.save(nextBaseline)) {
+          pendingBaseline = { ...nextBaseline };
+          syncConfigHealth(true);
+        } else {
+          pendingBaseline = null;
           syncConfigHealth();
         }
-      } else {
-        nativeBaseline.save(nextBaseline);
+        emitForecastUpdated();
+        return true;
       }
-    }).catch(() => {}).finally(() => {
+      if (!nativeBaseline.save(nextBaseline)) {
+        pendingBaseline = { ...nextBaseline };
+        syncConfigHealth(true);
+      } else {
+        pendingBaseline = null;
+        syncConfigHealth();
+      }
+      return true;
+    }).catch(() => false).finally(() => {
       if (nativeSettingsRefresh === run) {
         nativeSettingsRefresh = null;
       }
     });
     nativeSettingsRefresh = run;
     return run;
+  };
+  const awaitNativeSettings = async (timeoutMs = nativeSettingsTimeoutMs) => {
+    if (!serviceHost.readSettings)
+      return true;
+    if (!alertStore.isStorageHealthy())
+      return false;
+    const pending = refreshNativeSettings();
+    if (timeoutMs <= 0)
+      return false;
+    let timer;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined)
+        clearTimeout(timer);
+    }
   };
   controller = createForecastController({
     dataDir,
@@ -2674,10 +2758,12 @@ function createServiceRuntime({
     }),
     onFreshForecast: async (observation, atMs) => {
       syncConfigHealth();
-      refreshNativeSettings();
+      const synced = await awaitNativeSettings();
       if (!alertStore.isStorageHealthy())
         return;
       emitForecastUpdated();
+      if (!synced)
+        return;
       const before = JSON.stringify(alertStore.getStateSummary());
       await alertStore.evaluate(observation, atMs);
       syncConfigHealth();
@@ -2710,7 +2796,11 @@ function createServiceRuntime({
   });
   const runSchedule = async (_request, context) => {
     pickLocale(context?.locale, true);
-    refreshNativeSettings();
+    const synced = await awaitNativeSettings();
+    if (!synced) {
+      syncConfigHealth();
+      return { ok: true, skipped: "settings-timeout" };
+    }
     if (!alertStore.isStorageHealthy()) {
       syncConfigHealth();
       return { ok: true, skipped: "disabled" };
@@ -2728,7 +2818,7 @@ function createServiceRuntime({
   };
   const readState = async (context) => {
     const locale = pickLocale(context?.locale);
-    refreshNativeSettings();
+    await awaitNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       syncConfigHealth();
       throw new Error("Service storage unavailable");
@@ -2746,13 +2836,21 @@ function createServiceRuntime({
       syncConfigHealth();
       throw new Error("Service storage unavailable");
     }
-    settingsMutationSeq += 1;
+    const before = alertStore.getSettings();
+    let updated;
     try {
-      alertStore.updateSettings(settings, controller.getCurrentSnapshot());
+      updated = alertStore.updateSettings(settings, controller.getCurrentSnapshot());
     } catch (error) {
       syncConfigHealth();
       throw error;
     }
+    settingsMutationSeq += 1;
+    for (const key of ["enabled", "threshold", "notifyGlobalReset", "notifyBankedGrant", "timeZone"]) {
+      if (updated[key] !== before[key]) {
+        fieldMutationSeq[key] = settingsMutationSeq;
+      }
+    }
+    flushPendingBaseline();
     syncConfigHealth();
     const state = buildState(locale);
     emitForecastUpdated(state);
@@ -2760,7 +2858,7 @@ function createServiceRuntime({
   };
   const refreshState = async (context) => {
     const locale = pickLocale(context?.locale);
-    refreshNativeSettings();
+    await awaitNativeSettings();
     if (!alertStore.isStorageHealthy()) {
       syncConfigHealth();
       throw new Error("Service storage unavailable");
@@ -2792,7 +2890,9 @@ function createServiceRuntime({
     flushConfigHealth: () => configQueue,
     flushEmits: () => emitQueue,
     flushLocale: () => localeRefresh ?? Promise.resolve(),
-    flushNativeSettings: () => nativeSettingsRefresh ?? Promise.resolve(),
+    flushNativeSettings: () => nativeSettingsRefresh ? nativeSettingsRefresh.then(() => {
+      return;
+    }) : Promise.resolve(),
     handlers: {
       readUsage,
       runSchedule,

@@ -5,12 +5,12 @@
     "": {
       "name": "openchamber-codex-reset-forecast",
       "devDependencies": {
-        "@openchamber/sdk": "2.11.0",
+        "@openchamber/sdk": "2.11.1",
       },
     },
   },
   "packages": {
-    "@openchamber/sdk": ["@openchamber/sdk@2.11.0", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-KPpl23cDTCFnJcPxO7BFT0Nqqstfxfs56ov9jK+sm+EJvKmuYc/ahjE6L+ORxQ+knO1FQnA+Rj973wSqUdcYLg=="],
+    "@openchamber/sdk": ["@openchamber/sdk@2.11.1", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-2VFu53V7Ww2DXnsDxUFxHok7nETqmrs2WcTT0RDH2AU1HQCGotl4r56BmqEnKi5OO0hKAHm+iX7fuso8VRe72g=="],
 
     "zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
   }

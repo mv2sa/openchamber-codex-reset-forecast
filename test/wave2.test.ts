@@ -155,12 +155,18 @@ describe('Wave 2: manifest validation (contributes.settings + contributes.waits)
       NATIVE_SETTING_IDS.timeZone,
     ]);
 
-    // Verify all other manifest fields (including contributes.waits & wake capability) pass SDK 2.11.0 parseManifestJson.
-    const withoutSettings = structuredClone(pkg);
-    delete withoutSettings.openchamber.contributes.settings;
-    const manifestResult = parseManifestJson(JSON.stringify(withoutSettings));
+    // Verify the complete manifest (including contributes.settings, contributes.waits, and wake capability) passes SDK 2.11.1 parseManifestJson.
+    const manifestResult = parseManifestJson(JSON.stringify(pkg));
     expect(manifestResult.ok).toBe(true);
     if (manifestResult.ok) {
+      expect(manifestResult.manifest.contributes.settings?.[0]?.title).toBe('Reset alerts');
+      expect(manifestResult.manifest.contributes.settings?.[0]?.fields.map((f) => f.id)).toEqual([
+        NATIVE_SETTING_IDS.enabled,
+        NATIVE_SETTING_IDS.threshold,
+        NATIVE_SETTING_IDS.globalReset,
+        NATIVE_SETTING_IDS.bankedGrant,
+        NATIVE_SETTING_IDS.timeZone,
+      ]);
       const caps = requestedGuestCapabilities(manifestResult.manifest.contributes);
       expect(caps).toContain('notify');
       expect(caps).toContain('service');
@@ -720,6 +726,303 @@ describe('Wave 2: agent wait source lifecycle (reset-window)', () => {
       });
       expect(waitCheckOutcomeSchema.safeParse(checkReset.results[0]).success).toBe(true);
       expect(checkReset.results[0]).toEqual({ id: 'wResetCycle', complete: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('awaits bounded native settings reconciliation before schedule eligibility and alert evaluation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forecast-delayed-native-'));
+    try {
+      let time = BASE_TIME;
+      let nativeSettings: Record<string, string> = {
+        [NATIVE_SETTING_IDS.enabled]: 'false',
+        [NATIVE_SETTING_IDS.threshold]: '90',
+      };
+      const notified: GuestNotifyRequest[] = [];
+      let fetchCalls = 0;
+
+      const runtime = createServiceRuntime({
+        dataDir: dir,
+        nativeSettingsTimeoutMs: 120,
+        serviceHost: {
+          readSettings: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return { ...nativeSettings };
+          },
+          notify: async (req) => {
+            notified.push(req);
+            return { delivered: true };
+          },
+          emit: async () => ({ delivered: true }),
+          needsConfiguration: async () => ({ saved: true }),
+        },
+        now: () => time,
+        fetch: async () => {
+          fetchCalls += 1;
+          return Response.json(forecastPayload(time, 85, 88));
+        },
+      });
+
+      // 1. Delayed readSettings returning enabled=false skips scheduled check (zero tracker fetch).
+      const skipped = await runtime.handlers.runSchedule({ v: 1, requestId: 'sch-1', id: 'forecast-check', at: time });
+      expect(skipped).toEqual({ ok: true, skipped: 'disabled' });
+      expect(fetchCalls).toBe(0);
+
+      // 2. Re-enabling via delayed native settings (with threshold 90%) runs schedule and evaluates at 90% (no alert for 85%/88%).
+      nativeSettings = {
+        [NATIVE_SETTING_IDS.enabled]: 'true',
+        [NATIVE_SETTING_IDS.threshold]: '90',
+      };
+      const ran = await runtime.handlers.runSchedule({ v: 1, requestId: 'sch-2', id: 'forecast-check', at: time });
+      await runtime.flushAlerts();
+      expect(ran).toEqual({ ok: true });
+      expect(fetchCalls).toBe(1);
+      expect(notified).toHaveLength(0);
+
+      // 3. Stalled readSettings respects nativeSettingsTimeoutMs and fails safe (skips schedule & alert evaluation).
+      let stalledFetches = 0;
+      const stalledNotified: GuestNotifyRequest[] = [];
+      const stalledRuntime = createServiceRuntime({
+        dataDir: dir,
+        nativeSettingsTimeoutMs: 40,
+        serviceHost: {
+          readSettings: () => new Promise<Record<string, string>>(() => undefined),
+          notify: async (req) => {
+            stalledNotified.push(req);
+            return { delivered: true };
+          },
+          emit: async () => ({ delivered: true }),
+          needsConfiguration: async () => ({ saved: true }),
+        },
+        now: () => time,
+        fetch: async () => {
+          stalledFetches += 1;
+          return Response.json(forecastPayload(time, 95, 98));
+        },
+      });
+      const start = Date.now();
+      const timedOutSchedule = await stalledRuntime.handlers.runSchedule({
+        v: 1, requestId: 'sch-timeout', id: 'forecast-check', at: time,
+      });
+      expect(timedOutSchedule).toEqual({ ok: true, skipped: 'settings-timeout' });
+      expect(stalledFetches).toBe(0);
+      await stalledRuntime.handlers.readUsage();
+      await stalledRuntime.flushAlerts();
+      expect(stalledNotified).toHaveLength(0);
+      expect(Date.now() - start).toBeLessThan(800);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('records superseded concurrent native read as consumed without overwriting newer page edits and handles baseline write failures', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forecast-concurrent-native-'));
+    try {
+      let releaseFirstRead!: (raw: Record<string, string>) => void;
+      const firstRead = new Promise<Record<string, string>>((resolve) => {
+        releaseFirstRead = resolve;
+      });
+      let readCount = 0;
+      const nativePayload = {
+        [NATIVE_SETTING_IDS.enabled]: 'false',
+        [NATIVE_SETTING_IDS.threshold]: '70',
+      };
+
+      const runtime = createServiceRuntime({
+        dataDir: dir,
+        serviceHost: {
+          readSettings: async () => {
+            readCount += 1;
+            if (readCount === 1) return firstRead;
+            return { ...nativePayload };
+          },
+          notify: async () => ({ delivered: true }),
+          emit: async () => ({ delivered: true }),
+          needsConfiguration: async () => ({ saved: true }),
+        },
+        now: () => BASE_TIME,
+        fetch: async () => Response.json(forecastPayload(BASE_TIME, 30, 40)),
+      });
+
+      // User saves fine-grained 73% threshold on the Forecast page while startup readSettings() is in flight.
+      await runtime.handlers.saveSettings({ ...DEFAULT_ALERT_SETTINGS, threshold: 73 });
+      expect(runtime.alertStore.getSettings().threshold).toBe(73);
+
+      // Concurrent startup read settles with threshold '70' AND enabled 'false':
+      // must consume conflicting threshold '70' without overwriting 73%, while STILL applying unrelated opt-out enabled=false!
+      releaseFirstRead({ ...nativePayload });
+      await runtime.flushNativeSettings();
+      expect(runtime.alertStore.getSettings().threshold).toBe(73);
+      expect(runtime.alertStore.getSettings().enabled).toBe(false);
+
+      // Subsequent identical readSettings() refresh must still preserve 73%.
+      await runtime.refreshNativeSettings();
+      expect(runtime.alertStore.getSettings().threshold).toBe(73);
+
+      // Fresh service restart with the same unchanged native '70' must also preserve 73%.
+      const restarted = createServiceRuntime({
+        dataDir: dir,
+        serviceHost: {
+          readSettings: async () => ({ ...nativePayload }),
+          notify: async () => ({ delivered: true }),
+          emit: async () => ({ delivered: true }),
+          needsConfiguration: async () => ({ saved: true }),
+        },
+        now: () => BASE_TIME,
+        fetch: async () => Response.json(forecastPayload(BASE_TIME, 30, 40)),
+      });
+      await restarted.flushNativeSettings();
+      expect(restarted.alertStore.getSettings().threshold).toBe(73);
+
+      // Baseline persistence failure (read-only data dir) reports needsConfiguration without applying unpersisted overrides.
+      const configNotices: Array<string | null> = [];
+      chmodSync(dir, 0o500);
+      try {
+        const roRuntime = createServiceRuntime({
+          dataDir: dir,
+          serviceHost: {
+            readSettings: async () => ({ [NATIVE_SETTING_IDS.threshold]: '90' }),
+            notify: async () => ({ delivered: true }),
+            emit: async () => ({ delivered: true }),
+            needsConfiguration: async (msg) => {
+              configNotices.push(msg);
+              return { saved: true };
+            },
+          },
+          now: () => BASE_TIME,
+          fetch: async () => Response.json(forecastPayload(BASE_TIME, 30, 40)),
+        });
+        await roRuntime.flushNativeSettings();
+        await roRuntime.flushConfigHealth();
+        expect(roRuntime.alertStore.getSettings().threshold).toBe(73);
+        expect(configNotices.some((msg) => typeof msg === 'string' && msg.includes('data folder'))).toBe(true);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('wait check prioritizes confirmed reset over next-cycle odds for probability-only waits, preserves announcement waits, and ignores pre-registration resets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forecast-waits-reset-edge-'));
+    try {
+      let time = BASE_TIME;
+      let payload: Record<string, unknown> = forecastPayload(time, 30, 50);
+
+      const runtime = createServiceRuntime({
+        dataDir: dir,
+        serviceHost: {
+          notify: async () => ({ delivered: true }),
+          emit: async () => ({ delivered: true }),
+          needsConfiguration: async () => ({ saved: true }),
+        },
+        now: () => time,
+        fetch: async () => Response.json(payload),
+      });
+
+      // Seed initial observation with PREV_RESET.
+      await runtime.handlers.readUsage();
+      await runtime.flushAlerts();
+
+      // 1. Pre-registration unobserved reset: a reset happens at BASE_TIME + 10m, wait registers at BASE_TIME + 20m
+      // before the service polls again. First fresh check discovers the pre-registration reset -> wait must stay pending!
+      const preRegResetAt = BASE_TIME + 10 * 60_000;
+      time = BASE_TIME + 20 * 60_000;
+      const sPreReg = await runtime.handlers.waitStart({
+        v: 1,
+        requestId: 'pre-1',
+        wait: { id: 'wPreReg', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80 }, session: { id: 's1', directory: null } },
+      });
+      expect(sPreReg.ok).toBe(true);
+      if (!sPreReg.ok) throw new Error('expected ok');
+
+      time += 60_000;
+      payload = forecastPayload(time, 45, 60, { last_reset_at: new Date(preRegResetAt).toISOString() });
+      const checkPreReg = await runtime.handlers.waitCheck({
+        v: 1,
+        requestId: 'chk-pre',
+        waits: [{ id: 'wPreReg', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80 }, state: sPreReg.state ?? null }],
+      });
+      expect(checkPreReg.results[0]).toMatchObject({ id: 'wPreReg', fired: false });
+      const updatedPreRegState = 'state' in checkPreReg.results[0] ? checkPreReg.results[0].state : null;
+
+      // 2. Confirmed reset AFTER wait start while next cycle's odds already exceed target:
+      // - wPreReg (probability-only) MUST complete silently instead of firing on next-cycle 90% odds.
+      // - wAnnOnly (announcement-only) and wMixed (minChance48h + onAnnouncement) MUST stay active (fired: false) when no announcement is present!
+      const sAnnOnly = await runtime.handlers.waitStart({
+        v: 1,
+        requestId: 'ann-1',
+        wait: { id: 'wAnnOnly', type: WAIT_RESET_WINDOW_ID, args: { onAnnouncement: true }, session: { id: 's1', directory: null } },
+      });
+      const sMixed = await runtime.handlers.waitStart({
+        v: 1,
+        requestId: 'mix-1',
+        wait: { id: 'wMixed', type: WAIT_RESET_WINDOW_ID, args: { minChance48h: 95, onAnnouncement: true }, session: { id: 's1', directory: null } },
+      });
+      expect(sAnnOnly.ok && sMixed.ok).toBe(true);
+      if (!sAnnOnly.ok || !sMixed.ok) throw new Error('expected ok');
+
+      time = NEXT_RESET + 60_000;
+      payload = forecastPayload(time, 90, 92, { last_reset_at: new Date(NEXT_RESET).toISOString() });
+      const checkAfterReset = await runtime.handlers.waitCheck({
+        v: 1,
+        requestId: 'chk-after-reset',
+        waits: [
+          { id: 'wPreReg', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80 }, state: updatedPreRegState },
+          { id: 'wAnnOnly', type: WAIT_RESET_WINDOW_ID, args: { onAnnouncement: true }, state: sAnnOnly.state ?? null },
+          { id: 'wMixed', type: WAIT_RESET_WINDOW_ID, args: { minChance48h: 95, onAnnouncement: true }, state: sMixed.state ?? null },
+        ],
+      });
+      expect(checkAfterReset.results[0]).toEqual({ id: 'wPreReg', complete: true });
+      expect(checkAfterReset.results[1]).toMatchObject({ id: 'wAnnOnly', fired: false });
+      expect(checkAfterReset.results[2]).toMatchObject({ id: 'wMixed', fired: false });
+
+      // 3. Stale check on a wait with null baseline must NOT absorb a post-registration reset into its baseline!
+      const sNullBase = {
+        startedAtMs: BASE_TIME,
+        baselineLastResetAtMs: null,
+        lastCheckedAtMs: BASE_TIME,
+      };
+      time = NEXT_RESET + 20 * 60_000;
+      const staleDir = mkdtempSync(join(tmpdir(), 'forecast-waits-stale-base-'));
+      try {
+        let shouldFail = true;
+        const staleRuntime = createServiceRuntime({
+          dataDir: staleDir,
+          serviceHost: {
+            notify: async () => ({ delivered: true }),
+            emit: async () => ({ delivered: true }),
+            needsConfiguration: async () => ({ saved: true }),
+          },
+          now: () => time,
+          fetch: async () => {
+            if (shouldFail) throw new Error('network error');
+            return Response.json(forecastPayload(time, 95, 96, { last_reset_at: new Date(NEXT_RESET).toISOString() }));
+          },
+        });
+        const staleCheck = await staleRuntime.handlers.waitCheck({
+          v: 1,
+          requestId: 'chk-stale-null',
+          waits: [{ id: 'wNullBase', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80 }, state: sNullBase }],
+        });
+        expect(staleCheck.results[0]).toMatchObject({ id: 'wNullBase', fired: false });
+        const afterStaleState = 'state' in staleCheck.results[0] ? staleCheck.results[0].state as Record<string, unknown> : null;
+        expect(afterStaleState?.baselineLastResetAtMs).toBeNull();
+
+        // Once fresh data arrives with NEXT_RESET > startedAtMs, wNullBase completes silently instead of firing on 95% next-cycle odds!
+        shouldFail = false;
+        time += 65_000;
+        const freshCheck = await staleRuntime.handlers.waitCheck({
+          v: 1,
+          requestId: 'chk-fresh-null',
+          waits: [{ id: 'wNullBase', type: WAIT_RESET_WINDOW_ID, args: { minChance24h: 80 }, state: afterStaleState }],
+        });
+        expect(freshCheck.results[0]).toEqual({ id: 'wNullBase', complete: true });
+      } finally {
+        rmSync(staleDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

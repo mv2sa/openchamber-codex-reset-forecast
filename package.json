@@ -1,6 +1,6 @@
 {
   "name": "openchamber-codex-reset-forecast",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Codex reset forecasts and configurable reset-imminent notifications for OpenChamber.",
   "license": "MIT",
   "private": true,
@@ -13,7 +13,7 @@
     "check": "bun run build && node --check service/main.js && node --check page/main.js && bun run test && bun run check:sdk && bun run package && bun --no-install node_modules/@openchamber/sdk/scripts/check-guest.ts dist/install"
   },
   "devDependencies": {
-    "@openchamber/sdk": "2.11.0"
+    "@openchamber/sdk": "2.11.1"
   },
   "openchamber": {
     "apiVersion": 1,
