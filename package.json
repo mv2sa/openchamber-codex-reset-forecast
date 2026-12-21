@@ -1,6 +1,6 @@
 {
   "name": "openchamber-codex-reset-forecast",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Codex reset forecasts and configurable reset-imminent notifications for OpenChamber.",
   "license": "MIT",
   "private": true,
@@ -22,7 +22,7 @@
       "panel": {
         "id": "codex-reset-forecast",
         "name": "Codex reset forecast",
-        "icon": "radar"
+        "icon": "icon.svg"
       },
       "page": {
         "entry": "page/index.html",

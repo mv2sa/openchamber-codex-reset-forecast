@@ -17,7 +17,7 @@ The extension comes prebuilt. You don't need an OpenAI login or API key.
    https://github.com/mv2sa/openchamber-codex-reset-forecast
    ```
 
-   Or download the [prebuilt v0.4.0 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.4.0/openchamber-codex-reset-forecast-0.4.0.zip) and drop it onto the same field.
+   Or download the [prebuilt v0.4.1 ZIP](https://github.com/mv2sa/openchamber-codex-reset-forecast/releases/download/v0.4.1/openchamber-codex-reset-forecast-0.4.1.zip) and drop it onto the same field.
 3. Review **Run a local service** (with hourly scheduled check), **Send notifications**, and **Wake sessions** (for the `reset-window` agent wait source). The service has the full permissions of the user running OpenChamber on the host. Choose **Allow and enable** only if you trust the extension.
 4. To receive desktop and phone alerts, turn on **Codex reset forecast** under **Settings → Notifications** (OpenChamber starts every extension muted).
 
@@ -129,4 +129,4 @@ bun run check
 
 The check rebuilds `service/main.js` and `page/main.js`, checks their syntax, runs offline tests, validates the extension with the SDK, and verifies the ZIP and staged install folder. Commit the generated bundles with their source so repository and folder installs need no build step.
 
-For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.4.0.zip` makes a separate copy, so later edits in the repository won't change the running extension.
+For local development, add the repository folder in **Settings → Extensions**. A folder install uses those files directly. Installing `dist/openchamber-codex-reset-forecast-0.4.1.zip` makes a separate copy, so later edits in the repository won't change the running extension.
