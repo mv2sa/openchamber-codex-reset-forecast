@@ -8,7 +8,7 @@ Data: [codex-reset.com](https://codex-reset.com/). Desktop and mobile in OpenCha
 
 ## Install
 
-The extension comes prebuilt. You don't need an OpenAI login or API key.
+The prebuilt extension reads the public forecast, so you don't need an OpenAI login or API key.
 
 1. In OpenChamber 2.11.1 or later, open **Settings → Extensions**.
 2. Paste this address into **Folder, ZIP, or URL** and choose **Add**:
